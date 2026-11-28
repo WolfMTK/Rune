@@ -1,3 +1,5 @@
+use smallvec::SmallVec;
+
 use pyo3::{Bound, PyAny, Python, types::PyBytes};
 
 use crate::common::{
@@ -23,7 +25,7 @@ pub(crate) struct Converter<'p, 'py, W> {
     pub(crate) in_key: bool,
     pub(crate) wire: W,
     pub(crate) keys: KeyCache,
-    pub(crate) items: Vec<Bound<'py, PyAny>>,
+    pub(crate) items: SmallVec<[Bound<'py, PyAny>; 32]>,
 }
 
 impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
@@ -44,7 +46,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
             in_key: false,
             wire,
             keys: KeyCache,
-            items: Vec::new(),
+            items: SmallVec::new(),
         }
     }
 

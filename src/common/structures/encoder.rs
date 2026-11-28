@@ -1,9 +1,13 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pyo3::{
     Borrowed, Bound, Py, PyAny, PyErr, PyResult, Python,
-    exceptions::{PyKeyError, PyOverflowError, PyRecursionError, PyTypeError, PyValueError},
+    exceptions::{
+        PyKeyError, PyOverflowError, PyRecursionError, PyRuntimeError, PyTypeError, PyValueError,
+    },
     ffi, intern,
     prelude::{
         PyAnyMethods, PyBytesMethods, PyDictMethods, PyListMethods, PyStringMethods, PyTypeMethods,
@@ -14,6 +18,7 @@ use pyo3::{
         PyList, PySet, PySetMethods, PySlice, PyString, PyTuple, PyTupleMethods, PyType,
     },
 };
+use smallvec::SmallVec;
 use uuid::Uuid;
 
 use crate::{
@@ -37,8 +42,8 @@ use crate::{
             options::Hook,
             plan::Plan,
             temporal::{
-                date_text_into, datetime_text_into, epoch_micros, temporal_text,
-                temporal_text_into, time_text_into, timedelta_text_into, timestamp_payload,
+                date_text_into, datetime_text_into, epoch_micros, temporal_text_into,
+                time_text_into, timedelta_text_into, timestamp_payload,
             },
             values::py_string_value,
         },
@@ -50,8 +55,11 @@ use crate::{
 };
 
 const KIND_CACHE_SIZE: usize = 8;
+const LAYOUT_CACHE_SIZE: usize = 256;
 
 pub(crate) type LayoutCache = Mutex<RuneMap<usize, (Py<PyType>, Arc<StructLayout>)>>;
+type KindCache<'py> = SmallVec<[(usize, Bound<'py, PyType>, Kind); 8]>;
+type EnumCache<'py> = SmallVec<[(usize, Bound<'py, PyAny>, Bound<'py, PyAny>); 4]>;
 
 pub(crate) struct Encoder<'f, 'py, W> {
     pub(crate) writer: W,
@@ -62,9 +70,9 @@ pub(crate) struct Encoder<'f, 'py, W> {
     pub(crate) order: Order,
     pub(crate) uuid_format: UuidFormat,
     pub(crate) encoding_decimal_replacement: bool,
-    pub(crate) kinds: RuneMap<usize, (Bound<'py, PyType>, Kind)>,
-    pub(crate) enum_values: RuneMap<usize, (Bound<'py, PyAny>, Bound<'py, PyAny>)>,
-    pub(crate) pending_fields: Vec<(usize, Bound<'py, PyAny>)>,
+    pub(crate) kinds: KindCache<'py>,
+    pub(crate) enum_values: EnumCache<'py>,
+    pub(crate) pending_fields: SmallVec<[(usize, Bound<'py, PyAny>); 16]>,
     type_cache: [(usize, Kind); KIND_CACHE_SIZE],
 }
 
@@ -85,8 +93,12 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
         if let Some(kind) = Kind::from_exact_instance(obj) {
             return Ok(kind);
         }
-        let kind = match self.kinds.get(&key) {
-            Some((_, kind)) => kind.clone(),
+        let kind = match self
+            .kinds
+            .iter()
+            .find(|(cached_key, _, _)| *cached_key == key)
+        {
+            Some((_, _, kind)) => kind.clone(),
             None => self.classify_kind(obj)?,
         };
         self.type_cache[slot] = (key, kind.clone());
@@ -117,7 +129,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
         } else {
             Kind::Unknown
         };
-        self.kinds.insert(key, (ty, kind.clone()));
+        self.kinds.push((key, ty, kind.clone()));
         Ok(kind)
     }
 
@@ -126,7 +138,6 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
         let cached = self
             .layouts
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&key)
             .map(|(_, layout)| layout.clone());
         if let Some(layout) = cached {
@@ -137,10 +148,24 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
         } else {
             StructLayout::load(ty, ty)?
         });
-        self.layouts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(key, (ty.clone().unbind(), layout.clone()));
+        let evicted = {
+            let mut layouts = self.layouts.lock();
+            if let Some((_, cached)) = layouts.get(&key) {
+                return Ok(cached.clone());
+            }
+            let evicted = if layouts.len() >= LAYOUT_CACHE_SIZE {
+                layouts
+                    .keys()
+                    .next()
+                    .copied()
+                    .and_then(|key| layouts.remove(&key))
+            } else {
+                None
+            };
+            layouts.insert(key, (ty.clone().unbind(), layout.clone()));
+            evicted
+        };
+        drop(evicted);
         Ok(layout)
     }
 
@@ -245,14 +270,19 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
         match kind {
             Kind::Uncommon if is_decimal(key)? => self.encode_decimal::<true>(key),
             Kind::Uncommon if is_temporal_type(&key.get_type())? => {
-                self.writer.write_key(Token::Str(&temporal_text(key)?));
+                let mut storage = [0_u8; 40];
+                let mut text = TextBuf::new(&mut storage);
+                temporal_text_into(key, &mut text)?;
+                self.writer.write_key(Token::Str(text.as_str()));
                 Ok(())
             }
             Kind::Uuid => {
                 let value: u128 = key.getattr(intern!(key.py(), "int"))?.extract()?;
-                self.writer.write_key(Token::Str(
-                    &Uuid::from_bytes(value.to_be_bytes()).to_string(),
-                ));
+                let mut buffer = [0_u8; 36];
+                let text = Uuid::from_bytes(value.to_be_bytes())
+                    .hyphenated()
+                    .encode_lower(&mut buffer);
+                self.writer.write_key(Token::Str(text));
                 Ok(())
             }
             Kind::Bytes => {
@@ -286,13 +316,18 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
     fn encode_uuid(&mut self, obj: &Bound<'py, PyAny>) -> PyResult<()> {
         let value: u128 = obj.getattr(intern!(obj.py(), "int"))?.extract()?;
         let bytes = value.to_be_bytes();
+        let uuid = Uuid::from_bytes(bytes);
         match self.uuid_format {
-            UuidFormat::Canonical => self
-                .writer
-                .write(Token::Str(&Uuid::from_bytes(bytes).to_string())),
-            UuidFormat::Hex => self
-                .writer
-                .write(Token::Str(&Uuid::from_bytes(bytes).simple().to_string())),
+            UuidFormat::Canonical => {
+                let mut buffer = [0_u8; 36];
+                self.writer
+                    .write(Token::Str(uuid.hyphenated().encode_lower(&mut buffer)));
+            }
+            UuidFormat::Hex => {
+                let mut buffer = [0_u8; 32];
+                self.writer
+                    .write(Token::Str(uuid.simple().encode_lower(&mut buffer)));
+            }
             UuidFormat::Bytes => self.writer.write(Token::Bytes(&bytes)),
         }
         Ok(())
@@ -352,8 +387,9 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
         {
             let seconds = micros.div_euclid(MICROS_PER_SECOND) as i64;
             let nanos = (micros.rem_euclid(MICROS_PER_SECOND) * 1000) as u32;
+            let (payload, payload_len) = timestamp_payload(seconds, nanos);
             self.writer
-                .write_ext(TIMESTAMP_EXT_CODE, &timestamp_payload(seconds, nanos));
+                .write_ext(TIMESTAMP_EXT_CODE, &payload[..payload_len]);
             return Ok(());
         }
         let mut storage = [0_u8; 40];
@@ -369,8 +405,9 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
         {
             let seconds = micros.div_euclid(MICROS_PER_SECOND) as i64;
             let nanos = (micros.rem_euclid(MICROS_PER_SECOND) * 1000) as u32;
+            let (payload, payload_len) = timestamp_payload(seconds, nanos);
             self.writer
-                .write_ext(TIMESTAMP_EXT_CODE, &timestamp_payload(seconds, nanos));
+                .write_ext(TIMESTAMP_EXT_CODE, &payload[..payload_len]);
             return Ok(());
         }
         let mut storage = [0_u8; 40];
@@ -460,12 +497,15 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
 
     fn enum_value(&mut self, member: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
         let key = member.as_ptr() as usize;
-        if let Some((_, value)) = self.enum_values.get(&key) {
+        if let Some((_, _, value)) = self
+            .enum_values
+            .iter()
+            .find(|(cached_key, _, _)| *cached_key == key)
+        {
             return Ok(value.clone());
         }
         let value = member.getattr(intern!(member.py(), "value"))?;
-        self.enum_values
-            .insert(key, (member.clone(), value.clone()));
+        self.enum_values.push((key, member.clone(), value.clone()));
         Ok(value)
     }
 
@@ -492,7 +532,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
 
     #[inline(never)]
     fn encode_sorted_items(&mut self, items: &Bound<'py, PyAny>) -> PyResult<()> {
-        let sorted = PyList::new(items.py(), items.try_iter()?.collect::<PyResult<Vec<_>>>()?)?;
+        let sorted = collect_list(items)?;
         sorted.sort()?;
         self.encode_container(Token::ArrayStart(sorted.len()), |encoder| {
             for item in sorted.iter() {
@@ -561,10 +601,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
     fn encode_frozendict(&mut self, frozendict: &Bound<'py, PyAny>) -> PyResult<()> {
         let items = frozendict.call_method0(intern!(frozendict.py(), "items"))?;
         if self.order.sorts_containers() {
-            let pairs = PyList::new(
-                frozendict.py(),
-                items.try_iter()?.collect::<PyResult<Vec<_>>>()?,
-            )?;
+            let pairs = collect_list(&items)?;
             return self.encode_sorted_map(&pairs);
         }
         self.encode_container(Token::MapStart(frozendict.len()?), |encoder| {
@@ -876,7 +913,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
         let class = obj.get_type().into_any();
         let settings = &layout.settings;
         let own_fields = instance_fields(obj, layout)?;
-        let fields = own_fields.as_deref().unwrap_or(layout.fields.as_slice());
+        let fields = own_fields.as_deref().unwrap_or(layout.fields.as_ref());
         let mut entries: Vec<(&str, Bound<'py, PyAny>)> =
             Vec::with_capacity(fields.len() + usize::from(settings.tag.is_some()));
         if let Some(tag) = &settings.tag {
@@ -912,6 +949,30 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
             Ok(())
         })
     }
+}
+
+#[allow(clippy::undocumented_unsafe_blocks)]
+fn collect_list<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> {
+    let py = obj.py();
+    let len = obj.len()?;
+    let list = unsafe {
+        Bound::from_owned_ptr_or_err(py, ffi::PyList_New(len as isize))?
+            .cast_into_unchecked::<PyList>()
+    };
+    let mut index = 0;
+    for item in obj.try_iter()? {
+        if index == len {
+            return Err(PyRuntimeError::new_err(
+                "Collection changed size during encoding",
+            ));
+        }
+        unsafe { ffi::PyList_SET_ITEM(list.as_ptr(), index as isize, item?.into_ptr()) };
+        index += 1;
+    }
+    unsafe {
+        (*list.as_ptr().cast::<ffi::PyListObject>()).ob_base.ob_size = index as isize;
+    }
+    Ok(list)
 }
 
 fn instance_fields(obj: &Bound<'_, PyAny>, layout: &StructLayout) -> PyResult<Option<Vec<Field>>> {
@@ -1035,9 +1096,9 @@ pub(crate) fn encode_partial_cached<'py, W: Writer>(
         order,
         uuid_format,
         encoding_decimal_replacement: false,
-        kinds: RuneMap::default(),
-        enum_values: RuneMap::default(),
-        pending_fields: Vec::new(),
+        kinds: SmallVec::new(),
+        enum_values: SmallVec::new(),
+        pending_fields: SmallVec::new(),
         type_cache: std::array::from_fn(|_| (0, Kind::Null)),
     };
     let result = encoder.encode(obj);

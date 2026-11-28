@@ -9,7 +9,7 @@ use crate::{
         reader::kind,
         structures::enums::{Failure, PathSegment},
     },
-    exceptions::{DecodeError, ParseError, ValidationError},
+    exceptions::{ParseError, is_decode_error, is_validation_error, validation_error},
 };
 
 pub(crate) struct Fail(Box<Failure>);
@@ -35,7 +35,7 @@ impl Fail {
     pub(crate) fn from_hook(py: Python<'_>, err: PyErr) -> Self {
         let is_rejection =
             err.is_instance_of::<PyTypeError>(py) || err.is_instance_of::<PyValueError>(py);
-        if !is_rejection || err.is_instance_of::<DecodeError>(py) {
+        if !is_rejection || is_decode_error(py, &err) {
             return err.into();
         }
         Failure::Invalid {
@@ -60,7 +60,7 @@ impl Fail {
     pub(crate) fn is_validation(&self, py: Python<'_>) -> bool {
         match &*self.0 {
             Failure::Invalid { .. } => true,
-            Failure::Python(err) => err.is_instance_of::<ValidationError>(py),
+            Failure::Python(err) => is_validation_error(py, err),
             Failure::Syntax(_) => false,
         }
     }
@@ -74,7 +74,7 @@ impl Fail {
                 reversed_path,
                 cause,
             } => {
-                let err = ValidationError::new_err(with_path(message, &reversed_path));
+                let err = validation_error(py, with_path(message, &reversed_path));
                 if let Some(cause) = cause {
                     err.set_cause(py, Some(cause.clone_ref(py)));
                     err.set_context(py, Some(cause));

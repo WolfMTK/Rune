@@ -49,9 +49,6 @@ mod rune {
     };
     #[pymodule_export]
     use crate::common::structures::converter::convert::convert;
-    #[pymodule_export]
-    use crate::exceptions::{DecodeError, EncodeError, ValidationError};
-
     #[pymodule_init]
     fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
         let sys = PyModule::import(m.py(), "sys")?;

@@ -4,16 +4,6 @@ from typing import Any, TypeVar, overload
 
 _T = TypeVar("_T")
 
-# exceptions.rs
-class EncodeError:
-    pass
-
-class DecodeError:
-    pass
-
-class ValidationError:
-    pass
-
 # common/raw.rs
 class Raw:
     def __init__(self, msg: str | bytes | bytearray | memoryview = ..., /) -> None: ...

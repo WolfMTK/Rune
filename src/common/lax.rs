@@ -8,7 +8,7 @@ use pyo3::{
 use crate::{
     common::structures::enums::{Primitive, Scalar},
     constants::MAX_SAFE_INTEGER,
-    exceptions::ValidationError,
+    exceptions::validation_error,
 };
 
 pub(crate) fn primitive<'py>(
@@ -65,7 +65,7 @@ pub(crate) fn integer<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, P
 pub(crate) fn big_integer<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyAny>> {
     py.get_type::<PyInt>().call1((text,)).map_err(|err| {
         if err.is_instance_of::<PyValueError>(py) {
-            ValidationError::new_err("Integer value out of range")
+            validation_error(py, "Integer value out of range")
         } else {
             err
         }

@@ -81,7 +81,7 @@ macro_rules! format_bindings {
         use pyo3::exceptions::{PyTypeError, PyValueError};
         use pyo3::prelude::PyAnyMethods;
         use pyo3::types::{
-            PyByteArray, PyBytes, PyBytesMethods, PyStringMethods, PyTuple, PyType,
+            PyByteArray, PyBytes, PyStringMethods, PyTuple, PyType,
         };
         use pyo3::{Bound, Py, PyAny, PyResult, Python, intern, pyclass, pymethods};
         use std::ffi::CStr;
@@ -97,7 +97,10 @@ macro_rules! format_bindings {
             write_into_buffer,
         };
         use $crate::common::raw::input_bytes;
-        use $crate::common::{Format, writer::Writer};
+        use $crate::common::{
+            Format,
+            writer::{Writer, take_buffer},
+        };
         use $crate::exceptions::ParseError;
 
         pub(crate) struct $format;
@@ -190,12 +193,30 @@ macro_rules! format_bindings {
                 py: Python<'py>,
                 items: &Bound<'py, PyAny>,
             ) -> PyResult<Bound<'py, PyBytes>> {
-                let mut out = Vec::new();
-                for item in items.try_iter()? {
-                    out.extend_from_slice(self.encode_one(py, &item?)?.as_bytes());
-                    out.push(b'\n');
-                }
-                Ok(PyBytes::new(py, &out))
+                let mut out = take_buffer();
+                let result = (|| {
+                    for item in items.try_iter()? {
+                        let (result, encoded) = encode_partial_cached::<$writer>(
+                            py,
+                            &item?,
+                            &self.hook,
+                            &self.decimal_format,
+                            self.order,
+                            self.uuid_format,
+                            &self.layouts,
+                        );
+                        let appended = result.map(|()| {
+                            out.extend_from_slice(&encoded);
+                            out.push(b'\n');
+                        });
+                        <$writer as Writer>::recycle_output(encoded);
+                        appended?;
+                    }
+                    Ok(())
+                })();
+                let bytes = result.map(|()| PyBytes::new(py, &out));
+                <$writer as Writer>::recycle_output(out);
+                bytes
             }
 
             #[pyo3(

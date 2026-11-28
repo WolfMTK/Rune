@@ -13,6 +13,7 @@ _BUILTIN_SCALARS = frozenset((str, int, float, bool))
 _INVALID_BUILTIN_TYPES = "builtin_types must be an iterable of types"
 _INVALID_DICT_KEY = "Only dicts with str-like or number-like keys are supported"
 _FROZENDICT = getattr(builtins, "frozendict", None)
+_EMPTY_BUILTIN_TYPES = frozenset()
 
 
 def to_builtins(
@@ -50,9 +51,16 @@ def _passthrough_types() -> dict[type, bool]:
     }
 
 
+@cache
+def _uuid_type() -> type:
+    import uuid
+
+    return uuid.UUID
+
+
 def _builtin_types(types: Iterable[type] | None) -> tuple[frozenset[type], tuple[type, ...]]:
     if types is None:
-        return frozenset(), ()
+        return _EMPTY_BUILTIN_TYPES, ()
     try:
         items = tuple(types)
     except TypeError:
@@ -89,8 +97,8 @@ class _Converter:
         self.str_keys = str_keys
         self.enc_hook = enc_hook
         self.order = order
-        self.json_types = frozenset(known)
-        self.uuid_type = next(item for item, subclassable in known.items() if subclassable)
+        self.json_types = known
+        self.uuid_type = _uuid_type()
 
     def convert(self, obj: Any, is_key: bool = False) -> Any:
         cls = type(obj)
@@ -101,9 +109,17 @@ class _Converter:
                 return obj
             return json.decode(json.encode(obj))
         if isinstance(obj, list):
-            return [self.convert(item) for item in obj]
+            return [
+                item if item is None or type(item) in _BUILTIN_SCALARS else self.convert(item)
+                for item in obj
+            ]
         if isinstance(obj, tuple):
-            return tuple(self.convert(item, is_key) for item in obj)
+            return tuple(
+                item
+                if item is None or type(item) in _BUILTIN_SCALARS
+                else self.convert(item, is_key)
+                for item in obj
+            )
         if isinstance(obj, Mapping):
             return self.convert_mapping(obj)
         if isinstance(obj, Struct):
@@ -131,13 +147,15 @@ class _Converter:
     def convert_mapping(self, obj: Mapping[Any, Any]) -> Any:
         out = {}
         for key, value in obj.items():
-            key = self.convert(key, True)
+            key = key if type(key) is str else self.convert(key, True)
             if self.str_keys:
                 if type(key) in (int, float):
                     key = str(key)
                 elif type(key) is not str:
                     raise TypeError(_INVALID_DICT_KEY)
-            out[key] = self.convert(value)
+            out[key] = (
+                value if value is None or type(value) in _BUILTIN_SCALARS else self.convert(value)
+            )
         if self.order is not None:
             out = dict(sorted(out.items()))
         if (
@@ -149,10 +167,14 @@ class _Converter:
         return out
 
     def convert_set(self, obj: set[Any] | frozenset[Any], is_key: bool) -> Any:
-        items = list(obj)
-        if self.order is not None:
-            items.sort()
-        converted = [self.convert(item, is_key) for item in items]
+        if all(item is None or type(item) in _BUILTIN_SCALARS for item in obj):
+            items = sorted(obj) if self.order is not None else obj
+            return tuple(items) if is_key else list(items)
+        items = sorted(obj) if self.order is not None else obj
+        converted = [
+            item if item is None or type(item) in _BUILTIN_SCALARS else self.convert(item, is_key)
+            for item in items
+        ]
         return tuple(converted) if is_key else converted
 
     def convert_struct(self, obj: Struct, is_key: bool) -> Any:
@@ -163,7 +185,13 @@ class _Converter:
             values = []
             if config.tag is not None:
                 values.append(config.tag)
-            values.extend(self.convert(getattr(obj, name), is_key) for name in names)
+            for name in names:
+                value = getattr(obj, name)
+                values.append(
+                    value
+                    if value is None or type(value) in _BUILTIN_SCALARS
+                    else self.convert(value, is_key)
+                )
             return tuple(values) if is_key else values
         out = {}
         if config.tag is not None:
@@ -171,7 +199,7 @@ class _Converter:
         encode_names = cls.__struct_encode_fields__
         defaults = cls.__struct_defaults__
         first_default = len(names) - len(defaults)
-        for index, (name, encode_name) in enumerate(zip(names, encode_names, strict=True)):
+        for index, name in enumerate(names):
             value = getattr(obj, name)
             if value is UNSET:
                 continue
@@ -181,7 +209,9 @@ class _Converter:
                 and _is_default(value, defaults[index - first_default])
             ):
                 continue
-            out[encode_name] = self.convert(value)
+            out[encode_names[index]] = (
+                value if value is None or type(value) in _BUILTIN_SCALARS else self.convert(value)
+            )
         return self.sort_object(out)
 
     def convert_dataclass(self, obj: Any) -> dict[str, Any]:
@@ -192,7 +222,11 @@ class _Converter:
             except AttributeError:
                 continue
             if value is not UNSET:
-                out[field.name] = self.convert(value)
+                out[field.name] = (
+                    value
+                    if value is None or type(value) in _BUILTIN_SCALARS
+                    else self.convert(value)
+                )
         return self.sort_object(out)
 
     def convert_attrs(self, obj: Any) -> dict[str, Any]:
@@ -206,7 +240,11 @@ class _Converter:
             except AttributeError:
                 continue
             if value is not UNSET:
-                out[name] = self.convert(value)
+                out[name] = (
+                    value
+                    if value is None or type(value) in _BUILTIN_SCALARS
+                    else self.convert(value)
+                )
         return self.sort_object(out)
 
     def sort_object(self, obj: dict[str, Any]) -> dict[str, Any]:

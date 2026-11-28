@@ -8,9 +8,7 @@ use pyo3::{
 
 use crate::{
     common::{
-        aliases::{
-            expand_type_alias, type_arg_or_any, typevar_bound, union_contains_any, union_members,
-        },
+        aliases::{expand_type_alias, type_arg_or_any, typevar_bound, union_members},
         cache::{cached_tag_lookup, plain_field_cache, plain_fields},
         classes::{class_tag, is_named_tuple_class, is_struct_class, struct_class, struct_info},
         py_typing::{
@@ -43,20 +41,29 @@ pub(crate) struct Compiler<'py> {
     pub(crate) lax: bool,
     pub(crate) nodes: Vec<Node>,
     pub(crate) constraint_sets: Vec<ConstraintSet>,
-    pub(crate) compiled: RuneMap<usize, (Bound<'py, PyAny>, NodeId)>,
+    pub(crate) compiled: RuneMap<usize, NodeId>,
 }
 
 impl<'py> Compiler<'py> {
     pub(crate) fn compile(&mut self, ty: &Bound<'py, PyAny>) -> PyResult<NodeId> {
         let key = ty.as_ptr() as usize;
-        if let Some(&(_, id)) = self.compiled.get(&key) {
+
+        if let Some(&id) = self.compiled.get(&key) {
             return Ok(id);
         }
+
         if let Some(bound) = typevar_bound(ty)? {
             let id = self.compile(&bound)?;
-            self.compiled.insert(key, (ty.clone(), id));
+            self.compiled.insert(key, id);
             return Ok(id);
         }
+
+        let id = self.push_node(key, ty);
+        self.apply_shape(ty, id)?;
+        Ok(id)
+    }
+
+    fn push_node(&mut self, key: usize, ty: &Bound<'py, PyAny>) -> NodeId {
         let id = self.nodes.len();
         self.nodes.push(Node {
             ty: ty.clone().unbind(),
@@ -65,32 +72,41 @@ impl<'py> Compiler<'py> {
             calls_user_code: false,
             children_call_user_code: false,
         });
-        self.compiled.insert(key, (ty.clone(), id));
+        self.compiled.insert(key, id);
+        id
+    }
+
+    fn apply_shape(&mut self, ty: &Bound<'py, PyAny>, id: NodeId) -> PyResult<()> {
         let shape = self.classify(ty, id)?;
         let node = &mut self.nodes[id];
         node.accepted_kinds = shape.accepted_kinds(self.lax);
         node.calls_user_code = shape.calls_user_code(self.has_hook);
         node.shape = shape;
-        Ok(id)
+        Ok(())
     }
 
     fn classify(&mut self, ty: &Bound<'py, PyAny>, id: NodeId) -> PyResult<Shape> {
         if ty.is(any(self.py)?) || is_typevar(ty)? {
             return Ok(Shape::Any);
         }
+
         if is_new_type(ty)? {
             return self.classify_as(new_type_supertype(ty)?, id);
         }
+
         if let Some(primitive) = Primitive::from_type(ty) {
             return Ok(Shape::Primitive(primitive));
         }
+
         let origin = type_origin(ty)?;
         if let Some(origin) = &origin {
             if is_union_origin(origin)? {
-                if union_contains_any(ty)? {
+                let members = union_members(ty)?;
+                let any = any(self.py)?;
+                if members.iter().any(|member| member.is(any)) {
                     return Ok(Shape::Any);
                 }
-                return Ok(Shape::Union(self.union(ty)?));
+                return Ok(Shape::Union(self.union_plan(members)?));
             }
             if is_literal_origin(origin)? {
                 return Ok(Shape::Literal(LiteralPlan::load(ty)?));
@@ -99,66 +115,129 @@ impl<'py> Compiler<'py> {
                 return self.classify_as(type_arg_or_any(ty, 0)?, id);
             }
         }
+        self.classify_concrete(ty, origin, id)
+    }
+
+    fn classify_concrete(
+        &mut self,
+        ty: &Bound<'py, PyAny>,
+        origin: Option<Bound<'py, PyAny>>,
+        id: NodeId,
+    ) -> PyResult<Shape> {
         let base = origin.unwrap_or_else(|| ty.clone());
-        Ok(if is_enum_class(&base)? {
-            Shape::Enum(EnumPlan::load(ty)?)
-        } else if self.is_array_type(&base)? {
+
+        if is_enum_class(&base)? {
+            return Ok(Shape::Enum(EnumPlan::load(ty)?));
+        }
+        if let Some(shape) = self.collection_shape(ty, &base)? {
+            return Ok(shape);
+        }
+        if let Some(shape) = self.record_shape(ty, &base, id)? {
+            return Ok(shape);
+        }
+        if let Some(shape) = self.builtin_shape(&base)? {
+            return Ok(shape);
+        }
+        if let Some(container) = AbstractContainer::of(&base)? {
+            return self.abstract_container(ty, container);
+        }
+        if is_type_alias(&base) {
+            return self.classify_alias(ty, id);
+        }
+        if is_annotated_origin(&base)? {
+            return self.annotated(ty, id);
+        }
+        Ok(Shape::Custom(base.unbind()))
+    }
+
+    fn collection_shape(
+        &mut self,
+        ty: &Bound<'py, PyAny>,
+        base: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<Shape>> {
+        if self.is_array_type(base)? {
             let args = type_args(ty)?;
-            let item = if args.len() > 1 {
-                self.union_item(ty, args)?
-            } else {
-                self.compile(&type_arg_or_any(ty, 0)?)?
+            let item = match args.len() {
+                0 => self.compile(any(self.py)?)?,
+                1 => self.compile(&args[0])?,
+                _ => self.union_item(ty, args)?,
             };
-            Shape::Array(ArrayPlan::new(vec![item], true, base))
-        } else if frozendict(self.py).is_some_and(|class| base.is(class)) {
+            return Ok(Some(Shape::Array(ArrayPlan::new(
+                vec![item],
+                true,
+                base.clone(),
+            ))));
+        }
+        if frozendict(self.py).is_some_and(|class| base.is(class)) {
             let (keys, key, values) = self.dict_entries(ty)?;
-            Shape::Frozendict {
+            return Ok(Some(Shape::Frozendict {
                 class: base.clone().unbind(),
                 keys,
                 key,
                 values,
-            }
-        } else if is_type::<PyDict>(&base) {
+            }));
+        }
+        if is_type::<PyDict>(base) {
             let (keys, key, values) = self.dict_entries(ty)?;
-            Shape::Dict { keys, key, values }
-        } else if is_type::<PyTuple>(&base) {
-            self.tuple(ty, base)?
-        } else if is_named_tuple_class(&base)? {
-            self.named_tuple(ty, base)?
-        } else if is_struct_class(&base)? {
+            return Ok(Some(Shape::Dict { keys, key, values }));
+        }
+        if is_type::<PyTuple>(base) {
+            return Ok(Some(self.tuple(ty, base.clone())?));
+        }
+        Ok(None)
+    }
+
+    fn record_shape(
+        &mut self,
+        ty: &Bound<'py, PyAny>,
+        base: &Bound<'py, PyAny>,
+        id: NodeId,
+    ) -> PyResult<Option<Shape>> {
+        if is_named_tuple_class(base)? {
+            return Ok(Some(self.named_tuple(ty, base.clone())?));
+        }
+        if is_struct_class(base)? {
             let member = TaggedMember {
                 ty: ty.clone(),
-                class: base,
+                class: base.clone(),
                 node: id,
             };
-            Shape::Struct(Box::new(self.structure(&member)?))
-        } else if base.is(decimal_type(self.py)?) {
-            Shape::Decimal
-        } else if base.is(date(self.py)?) {
-            Shape::Date
-        } else if base.is(time(self.py)?) {
-            Shape::Time
-        } else if base.is(datetime(self.py)?) {
-            Shape::DateTime
-        } else if base.is(timedelta(self.py)?) {
-            Shape::TimeDelta
-        } else if base.is(uuid(self.py)?) {
-            Shape::Uuid
-        } else if let Some(bytes_type) = BytesType::from_type(&base) {
-            Shape::Bytes(bytes_type)
-        } else if let Some(shape) = native_shape(&base) {
-            shape
-        } else if is_typeddict_class(&base)? || is_plain_class(&base)? {
-            Shape::Struct(Box::new(self.plain_structure(ty, &base)?))
-        } else if let Some(container) = AbstractContainer::of(&base)? {
-            self.abstract_container(ty, container)?
-        } else if is_type_alias(&base) {
-            self.classify_alias(ty, id)?
-        } else if is_annotated_origin(&base)? {
-            self.annotated(ty, id)?
-        } else {
-            Shape::Custom(base.unbind())
-        })
+            return Ok(Some(Shape::Struct(Box::new(self.structure(&member)?))));
+        }
+        if is_typeddict_class(base)? || is_plain_class(base)? {
+            return Ok(Some(Shape::Struct(Box::new(
+                self.plain_structure(ty, base)?,
+            ))));
+        }
+        Ok(None)
+    }
+
+    fn builtin_shape(&self, base: &Bound<'py, PyAny>) -> PyResult<Option<Shape>> {
+        if base.is(decimal_type(self.py)?) {
+            return Ok(Some(Shape::Decimal));
+        }
+        if base.is(date(self.py)?) {
+            return Ok(Some(Shape::Date));
+        }
+        if base.is(time(self.py)?) {
+            return Ok(Some(Shape::Time));
+        }
+        if base.is(datetime(self.py)?) {
+            return Ok(Some(Shape::DateTime));
+        }
+        if base.is(timedelta(self.py)?) {
+            return Ok(Some(Shape::TimeDelta));
+        }
+        if base.is(uuid(self.py)?) {
+            return Ok(Some(Shape::Uuid));
+        }
+        if let Some(bytes) = BytesType::from_type(base) {
+            return Ok(Some(Shape::Bytes(bytes)));
+        }
+        if let Some(shape) = native_shape(base) {
+            return Ok(Some(shape));
+        }
+        Ok(None)
     }
 
     fn dict_entries(
@@ -200,11 +279,14 @@ impl<'py> Compiler<'py> {
             AbstractContainer::Set => self.py.get_type::<PySet>(),
             AbstractContainer::Mapping => self.py.get_type::<PyDict>(),
         };
-        let args = type_args(ty)?;
-        let concrete = if args.is_empty() {
-            concrete.into_any()
-        } else {
-            concrete.get_item(PyTuple::new(self.py, args)?)?
+        let mut args = type_args(ty)?;
+        let concrete = match args.len() {
+            0 => concrete.into_any(),
+            1 => {
+                let arg = args.pop();
+                concrete.get_item(arg)?
+            }
+            _ => concrete.get_item(PyTuple::new(self.py, args)?)?,
         };
         let inner = self.compile(&concrete)?;
         Ok(match container {
@@ -268,31 +350,37 @@ impl<'py> Compiler<'py> {
 
     fn tuple(&mut self, ty: &Bound<'py, PyAny>, base: Bound<'py, PyAny>) -> PyResult<Shape> {
         let mut args = type_args(ty)?;
-        let is_variadic = match args.as_slice() {
-            [] if is_type::<PyTuple>(ty) || !ty.hasattr(intern!(self.py, "__args__"))? => {
-                args.push(any(self.py)?.clone());
-                true
-            }
-            [_, ellipsis] if ellipsis.is(self.py.Ellipsis()) => {
-                args.pop();
-                true
-            }
-            _ => false,
+        let is_bare = args.is_empty()
+            && (is_type::<PyTuple>(ty) || !ty.hasattr(intern!(self.py, "__args__"))?);
+        let is_variadic = if is_bare {
+            true
+        } else if matches!(
+            args.as_slice(),
+            [_, ellipsis] if ellipsis.is(self.py.Ellipsis())
+        ) {
+            args.pop();
+            true
+        } else {
+            false
         };
-        let items = self.compile_all(&args)?;
+        let items = if is_bare {
+            vec![self.compile(any(self.py)?)?]
+        } else {
+            self.compile_all(&args)?
+        };
         Ok(Shape::Array(ArrayPlan::new(items, is_variadic, base)))
     }
 
     fn named_tuple(&mut self, ty: &Bound<'py, PyAny>, class: Bound<'py, PyAny>) -> PyResult<Shape> {
         let layout = TupleLayout::load(ty, &class)?;
-        let types: Vec<_> = layout
+        let fields = layout
             .fields
             .iter()
-            .map(|field| field.ty.bind(self.py).clone())
-            .collect();
+            .map(|field| self.compile(field.ty.bind(self.py)))
+            .collect::<PyResult<Vec<_>>>()?;
         Ok(Shape::NamedTuple(TuplePlan {
             class: class.unbind(),
-            fields: self.compile_all(&types)?,
+            fields,
             required_count: layout.required_count,
             has_generated_new: layout.has_generated_new,
         }))
@@ -301,17 +389,26 @@ impl<'py> Compiler<'py> {
     fn structure(&mut self, member: &TaggedMember<'py>) -> PyResult<StructPlan> {
         let ty = &member.ty;
         let layout = StructLayout::load(ty, &member.class)?;
+        let tag_index = if layout.settings.tag.is_some() {
+            self.build_tag_index_impl(std::slice::from_ref(member), &layout)?
+        } else {
+            None
+        };
         let info = struct_info(&member.class)?;
-        let mut fields = Vec::with_capacity(layout.fields.len());
-        for (field, default) in layout.fields.into_iter().zip(&info.get().field_defaults) {
-            fields.push(FieldPlan {
-                node: self.compile(field.ty.bind(self.py))?,
-                is_required: default.is_none(),
-                default: None,
-                name: field.name,
-                key: field.key,
-            });
-        }
+        let fields = layout
+            .fields
+            .into_iter()
+            .zip(&info.get().field_defaults)
+            .map(|(field, default)| {
+                Ok(FieldPlan {
+                    node: self.compile(field.ty.bind(self.py))?,
+                    is_required: default.is_none(),
+                    default: None,
+                    name: field.name,
+                    key: field.key,
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
         let slot_by_name: RuneMap<Box<str>, usize> = fields
             .iter()
             .enumerate()
@@ -323,20 +420,22 @@ impl<'py> Compiler<'py> {
                 type_name(ty)?
             )));
         }
+
         let min_array_length = fields
             .iter()
             .rposition(|field| field.is_required)
             .map_or(0, |last_required| last_required + 1);
+
+        // Можно переместить settings, поскольку layout больше не нужен.
         let settings = layout.settings;
+
         let has_str_tag = settings
             .tag
             .as_ref()
             .is_some_and(|tag| tag.bind(self.py).is_instance_of::<PyString>());
-        let tag_index = match settings.tag {
-            Some(_) => self.build_tag_index(std::slice::from_ref(member))?,
-            None => None,
-        };
+
         let constructor = Constructor::detect(ty, &member.class)?;
+
         Ok(StructPlan {
             target: ty.clone().unbind(),
             slot_by_name,
@@ -358,19 +457,21 @@ impl<'py> Compiler<'py> {
         class: &Bound<'py, PyAny>,
     ) -> PyResult<StructPlan> {
         let cached = plain_field_cache(ty)?;
-        let mut fields = Vec::with_capacity(cached.len());
-        for (key, entry) in cached.iter() {
-            let (field_ty, is_required, default): (Bound<'py, PyAny>, bool, Bound<'py, PyAny>) =
-                entry.extract()?;
-            let key = key.cast_into::<PyString>()?;
-            fields.push(FieldPlan {
-                node: self.compile(&field_ty)?,
-                name: key.to_str()?.into(),
-                key: key.unbind(),
-                is_required,
-                default: (!is_required).then(|| default.unbind()),
-            });
-        }
+        let fields = cached
+            .iter()
+            .map(|(key, entry)| {
+                let (field_ty, is_required, default): (Bound<'py, PyAny>, bool, Bound<'py, PyAny>) =
+                    entry.extract()?;
+                let key = key.cast_into::<PyString>()?;
+                Ok(FieldPlan {
+                    node: self.compile(&field_ty)?,
+                    name: key.to_str()?.into(),
+                    key: key.unbind(),
+                    is_required,
+                    default: (!is_required).then(|| default.unbind()),
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
         let slot_by_name: RuneMap<Box<str>, usize> = fields
             .iter()
             .enumerate()
@@ -400,10 +501,6 @@ impl<'py> Compiler<'py> {
         })
     }
 
-    fn union(&mut self, ty: &Bound<'py, PyAny>) -> PyResult<UnionPlan> {
-        self.union_plan(union_members(ty)?)
-    }
-
     fn union_item(
         &mut self,
         ty: &Bound<'py, PyAny>,
@@ -427,38 +524,53 @@ impl<'py> Compiler<'py> {
         Ok(id)
     }
 
-    fn union_plan(&mut self, members: Vec<Bound<'py, PyAny>>) -> PyResult<UnionPlan> {
+    fn union_plan(&mut self, mut args: Vec<Bound<'py, PyAny>>) -> PyResult<UnionPlan> {
         let mut accepts_none = false;
-        let (mut tagged, mut plain) = (Vec::new(), Vec::new());
-        let mut args = Vec::new();
-        for arg in members {
-            if arg.is_none() || is_type::<PyNone>(&arg) {
+        let mut tagged = Vec::new();
+        let mut plain: Vec<UnionMember> = Vec::new();
+
+        let mut error = None;
+        args.retain(|arg| {
+            if error.is_some() {
+                return false;
+            }
+
+            if arg.is_none() || is_type::<PyNone>(arg) {
                 accepts_none = true;
-                continue;
+                return false;
             }
-            if is_unset_type(&arg)? {
-                continue;
+
+            match is_unset_type(arg) {
+                Ok(true) => false,
+                Ok(false) => true,
+                Err(err) => {
+                    error = Some(err);
+                    false
+                }
             }
-            args.push(arg);
+        });
+
+        if let Some(error) = error {
+            return Err(error);
         }
+
         if args.len() > 1 {
             args.retain(|arg| !arg.is(raw_type(self.py)));
         }
-        for arg in args {
-            match struct_class(&arg)? {
-                Some(class) if class_tag(&class)?.is_some() => tagged.push((arg, class)),
-                _ => plain.push(arg),
+
+        args.into_iter().try_for_each(|arg| -> PyResult<()> {
+            if let Some(class) = struct_class(&arg)?
+                && class_tag(&class)?.is_some()
+            {
+                tagged.push((arg, class));
+                return Ok(());
             }
-        }
-        let plain = plain
-            .into_iter()
-            .map(|arg| {
-                Ok(UnionMember {
-                    node: self.compile(&arg)?,
-                    ty: arg.unbind(),
-                })
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+            plain.push(UnionMember {
+                node: self.compile(&arg)?,
+                ty: arg.unbind(),
+            });
+            Ok(())
+        })?;
         let tag_lookup = if tagged.len() > 1 {
             Some(cached_tag_lookup(self.py, &tagged)?.unbind())
         } else {
@@ -502,29 +614,55 @@ impl<'py> Compiler<'py> {
     }
 
     fn build_tag_index(&self, members: &[TaggedMember<'py>]) -> PyResult<Option<TagIndex>> {
-        let layouts = members
-            .iter()
-            .map(|member| StructLayout::load(&member.ty, &member.class))
-            .collect::<PyResult<Vec<_>>>()?;
-        let Some(first) = layouts.first().map(|layout| &layout.settings) else {
+        let Some((first_member, _)) = members.split_first() else {
             return Ok(None);
         };
+
+        let first_layout = StructLayout::load(&first_member.ty, &first_member.class)?;
+        self.build_tag_index_impl(members, &first_layout)
+    }
+
+    fn build_tag_index_impl(
+        &self,
+        members: &[TaggedMember<'py>],
+        first_layout: &StructLayout,
+    ) -> PyResult<Option<TagIndex>> {
+        let Some((first_member, remaining)) = members.split_first() else {
+            return Ok(None);
+        };
+
+        let first = &first_layout.settings;
         let mut index = TagIndex::default();
-        for (layout, member) in layouts.iter().zip(members) {
+
+        let mut insert = |layout: &StructLayout, member: &TaggedMember<'py>| -> PyResult<bool> {
             let Some(tag) = &layout.settings.tag else {
-                return Ok(None);
+                return Ok(false);
             };
+
             if layout.settings.array_like != first.array_like
                 || layout.settings.tag_field != first.tag_field
                 || layout.has_field(&first.tag_field)
             {
+                return Ok(false);
+            }
+
+            match index.insert(tag.bind(self.py), member.node)? {
+                Insertion::Added => Ok(true),
+                Insertion::Duplicate | Insertion::Unsupported => Ok(false),
+            }
+        };
+
+        if !insert(first_layout, first_member)? {
+            return Ok(None);
+        }
+
+        for member in remaining {
+            let layout = StructLayout::load(&member.ty, &member.class)?;
+            if !insert(&layout, member)? {
                 return Ok(None);
             }
-            match index.insert(tag.bind(self.py), member.node)? {
-                Insertion::Added => {}
-                Insertion::Duplicate | Insertion::Unsupported => return Ok(None),
-            }
         }
+
         Ok(Some(index.finish()))
     }
 
@@ -541,11 +679,17 @@ struct TaggedMember<'py> {
 
 pub(crate) fn plain_field_pairs<'py>(ty: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     let py = ty.py();
-    let mut pairs = Vec::new();
-    for (name, entry) in plain_fields(ty, true)?.iter() {
-        let (field_ty, _, _): (Bound<'py, PyAny>, bool, Bound<'py, PyAny>) = entry.extract()?;
-        pairs.push(PyTuple::new(py, [name, field_ty])?);
-    }
+    let fields = plain_fields(ty, true)?;
+
+    let pairs = fields
+        .iter()
+        .map(|(name, entry)| {
+            let (field_ty, _, _): (Bound<'py, PyAny>, bool, Bound<'py, PyAny>) = entry.extract()?;
+
+            PyTuple::new(py, [name, field_ty])
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+
     Ok(PyList::new(py, pairs)?.into_any())
 }
 

@@ -1,6 +1,5 @@
-use smallvec::SmallVec;
-
 use pyo3::{Bound, PyAny, Python, types::PyBytes};
+use smallvec::SmallVec;
 
 use crate::common::{
     naming::ExpectedName,

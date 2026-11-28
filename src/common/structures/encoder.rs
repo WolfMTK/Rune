@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
-use parking_lot::Mutex;
-
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use parking_lot::Mutex;
 use pyo3::{
     Borrowed, Bound, Py, PyAny, PyErr, PyResult, Python,
     exceptions::{

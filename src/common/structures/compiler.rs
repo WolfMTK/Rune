@@ -559,11 +559,11 @@ impl<'py> Compiler<'py> {
         }
 
         args.into_iter().try_for_each(|arg| -> PyResult<()> {
-            if let Some(class) = struct_class(&arg)? {
-                if class_tag(&class)?.is_some() {
-                    tagged.push((arg, class));
-                    return Ok(());
-                }
+            if let Some(class) = struct_class(&arg)?
+                && class_tag(&class)?.is_some()
+            {
+                tagged.push((arg, class));
+                return Ok(());
             }
             plain.push(UnionMember {
                 node: self.compile(&arg)?,
@@ -634,10 +634,7 @@ impl<'py> Compiler<'py> {
         let first = &first_layout.settings;
         let mut index = TagIndex::default();
 
-        let mut insert = |
-            layout: &StructLayout,
-            member: &TaggedMember<'py>,
-        | -> PyResult<bool> {
+        let mut insert = |layout: &StructLayout, member: &TaggedMember<'py>| -> PyResult<bool> {
             let Some(tag) = &layout.settings.tag else {
                 return Ok(false);
             };

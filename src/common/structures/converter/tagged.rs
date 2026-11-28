@@ -1,10 +1,9 @@
-use smallvec::smallvec;
-
 use pyo3::{
     Bound, PyAny,
     prelude::PyAnyMethods,
     types::{PyDict, PyDictMethods, PyInt, PyString},
 };
+use smallvec::smallvec;
 
 use crate::common::{
     failure::LengthRule,

@@ -1,6 +1,4 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use smallvec::SmallVec;
-
 use pyo3::{
     Bound, PyAny, PyErr, Python,
     exceptions::PyValueError,
@@ -8,6 +6,7 @@ use pyo3::{
     prelude::PyAnyMethods,
     types::{PyDict, PyDictMethods, PyFloat, PyInt, PyString, PyStringMethods},
 };
+use smallvec::SmallVec;
 use uuid::Uuid;
 
 use crate::{

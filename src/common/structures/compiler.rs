@@ -8,9 +8,7 @@ use pyo3::{
 
 use crate::{
     common::{
-        aliases::{
-            expand_type_alias, type_arg_or_any, typevar_bound, union_contains_any, union_members,
-        },
+        aliases::{expand_type_alias, type_arg_or_any, typevar_bound, union_members},
         cache::{cached_tag_lookup, plain_field_cache, plain_fields},
         classes::{class_tag, is_named_tuple_class, is_struct_class, struct_class, struct_info},
         py_typing::{
@@ -103,10 +101,12 @@ impl<'py> Compiler<'py> {
         let origin = type_origin(ty)?;
         if let Some(origin) = &origin {
             if is_union_origin(origin)? {
-                if union_contains_any(ty)? {
+                let members = union_members(ty)?;
+                let any = any(self.py)?;
+                if members.iter().any(|member| member.is(any)) {
                     return Ok(Shape::Any);
                 }
-                return Ok(Shape::Union(self.union(ty)?));
+                return Ok(Shape::Union(self.union_plan(members)?));
             }
             if is_literal_origin(origin)? {
                 return Ok(Shape::Literal(LiteralPlan::load(ty)?));
@@ -389,6 +389,11 @@ impl<'py> Compiler<'py> {
     fn structure(&mut self, member: &TaggedMember<'py>) -> PyResult<StructPlan> {
         let ty = &member.ty;
         let layout = StructLayout::load(ty, &member.class)?;
+        let tag_index = if layout.settings.tag.is_some() {
+            self.build_tag_index_impl(std::slice::from_ref(member), &layout)?
+        } else {
+            None
+        };
         let info = struct_info(&member.class)?;
         let fields = layout
             .fields
@@ -415,20 +420,22 @@ impl<'py> Compiler<'py> {
                 type_name(ty)?
             )));
         }
+
         let min_array_length = fields
             .iter()
             .rposition(|field| field.is_required)
             .map_or(0, |last_required| last_required + 1);
+
+        // Можно переместить settings, поскольку layout больше не нужен.
         let settings = layout.settings;
+
         let has_str_tag = settings
             .tag
             .as_ref()
             .is_some_and(|tag| tag.bind(self.py).is_instance_of::<PyString>());
-        let tag_index = match settings.tag {
-            Some(_) => self.build_tag_index(std::slice::from_ref(member))?,
-            None => None,
-        };
+
         let constructor = Constructor::detect(ty, &member.class)?;
+
         Ok(StructPlan {
             target: ty.clone().unbind(),
             slot_by_name,
@@ -494,10 +501,6 @@ impl<'py> Compiler<'py> {
         })
     }
 
-    fn union(&mut self, ty: &Bound<'py, PyAny>) -> PyResult<UnionPlan> {
-        self.union_plan(union_members(ty)?)
-    }
-
     fn union_item(
         &mut self,
         ty: &Bound<'py, PyAny>,
@@ -523,7 +526,8 @@ impl<'py> Compiler<'py> {
 
     fn union_plan(&mut self, mut args: Vec<Bound<'py, PyAny>>) -> PyResult<UnionPlan> {
         let mut accepts_none = false;
-        let (mut tagged, mut plain) = (Vec::new(), Vec::new());
+        let mut tagged = Vec::new();
+        let mut plain: Vec<UnionMember> = Vec::new();
 
         let mut error = None;
         args.retain(|arg| {
@@ -555,24 +559,18 @@ impl<'py> Compiler<'py> {
         }
 
         args.into_iter().try_for_each(|arg| -> PyResult<()> {
-            match struct_class(&arg)? {
-                Some(class) if class_tag(&class)?.is_some() => {
+            if let Some(class) = struct_class(&arg)? {
+                if class_tag(&class)?.is_some() {
                     tagged.push((arg, class));
+                    return Ok(());
                 }
-                _ => plain.push(arg),
             }
+            plain.push(UnionMember {
+                node: self.compile(&arg)?,
+                ty: arg.unbind(),
+            });
             Ok(())
         })?;
-
-        let plain = plain
-            .into_iter()
-            .map(|arg| {
-                Ok(UnionMember {
-                    node: self.compile(&arg)?,
-                    ty: arg.unbind(),
-                })
-            })
-            .collect::<PyResult<Vec<_>>>()?;
         let tag_lookup = if tagged.len() > 1 {
             Some(cached_tag_lookup(self.py, &tagged)?.unbind())
         } else {
@@ -616,15 +614,30 @@ impl<'py> Compiler<'py> {
     }
 
     fn build_tag_index(&self, members: &[TaggedMember<'py>]) -> PyResult<Option<TagIndex>> {
-        let Some((first_member, remaining)) = members.split_first() else {
+        let Some((first_member, _)) = members.split_first() else {
             return Ok(None);
         };
 
         let first_layout = StructLayout::load(&first_member.ty, &first_member.class)?;
+        self.build_tag_index_impl(members, &first_layout)
+    }
+
+    fn build_tag_index_impl(
+        &self,
+        members: &[TaggedMember<'py>],
+        first_layout: &StructLayout,
+    ) -> PyResult<Option<TagIndex>> {
+        let Some((first_member, remaining)) = members.split_first() else {
+            return Ok(None);
+        };
+
         let first = &first_layout.settings;
         let mut index = TagIndex::default();
 
-        let mut insert = |layout: &StructLayout, member: &TaggedMember<'py>| -> PyResult<bool> {
+        let mut insert = |
+            layout: &StructLayout,
+            member: &TaggedMember<'py>,
+        | -> PyResult<bool> {
             let Some(tag) = &layout.settings.tag else {
                 return Ok(false);
             };
@@ -642,7 +655,7 @@ impl<'py> Compiler<'py> {
             }
         };
 
-        if !insert(&first_layout, first_member)? {
+        if !insert(first_layout, first_member)? {
             return Ok(None);
         }
 

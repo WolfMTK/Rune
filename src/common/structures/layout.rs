@@ -228,7 +228,7 @@ impl Slot {
 }
 
 pub(crate) struct StructLayout {
-    pub(crate) fields: Vec<Field>,
+    pub(crate) fields: Box<[Field]>,
     pub(crate) settings: StructSettings,
     pub(crate) has_unset_fields: bool,
     pub(crate) may_miss_attributes: bool,
@@ -292,7 +292,7 @@ impl StructLayout {
         let has_unset_fields = fields.iter().any(|field| field.accepts_unset);
         let tag_key_plain = settings.tag.is_some() && is_plain_key(&settings.tag_field);
         Self {
-            fields,
+            fields: fields.into_boxed_slice(),
             settings,
             has_unset_fields,
             may_miss_attributes: false,

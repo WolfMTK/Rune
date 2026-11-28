@@ -8,7 +8,7 @@ use pyo3::{
     sync::PyOnceLock,
     types::{
         PyAnyMethods, PyDate, PyDateAccess, PyDateTime, PyDelta, PyDeltaAccess, PyDict, PyFloat,
-        PyFloatMethods, PyTime, PyTimeAccess, PyTzInfo,
+        PyFloatMethods, PyInt, PyTime, PyTimeAccess, PyTzInfo,
     },
 };
 
@@ -51,6 +51,16 @@ pub(crate) fn datetime_from_epoch<'py>(
     {
         return Err(Fail::invalid("Invalid epoch timestamp".to_owned()));
     }
+    if seconds.is_exact_instance_of::<PyInt>() {
+        let seconds = seconds
+            .extract::<i64>()
+            .map_err(|err| overflow_failure(py, err, "Epoch timestamp is out of range"))?;
+        return datetime_from_micros(
+            py,
+            i128::from(seconds) * MICROS_PER_SECOND,
+            "Epoch timestamp is out of range",
+        );
+    }
     let utc = PyTzInfo::utc(py)?;
     let epoch = PyDateTime::new(py, 1970, 1, 1, 0, 0, 0, 0, Some(&utc))?;
     timedelta_from_seconds(py, seconds)
@@ -79,25 +89,48 @@ pub(crate) fn datetime_from_timestamp<'py>(py: Python<'py>, data: &[u8]) -> Deco
         return Err(invalid());
     }
     let micros = i128::from(seconds) * MICROS_PER_SECOND + i128::from((nanos + 500) / 1000);
-    let (days, seconds, microseconds) = datetime_format::timedelta_components(micros);
-    let utc = PyTzInfo::utc(py)?;
-    let epoch = PyDateTime::new(py, 1970, 1, 1, 0, 0, 0, 0, Some(&utc))?;
-    PyDelta::new(py, days, seconds, microseconds, false)
-        .and_then(|offset| epoch.add(offset))
-        .map_err(|err| overflow_failure(py, err, "Timestamp is out of range"))
+    datetime_from_micros(py, micros, "Timestamp is out of range")
 }
 
-pub(crate) fn timestamp_payload(seconds: i64, nanos: u32) -> Vec<u8> {
+fn datetime_from_micros<'py>(py: Python<'py>, micros: i128, message: &'static str) -> Decoded<'py> {
+    let days = micros.div_euclid(MICROS_PER_DAY);
+    let date = i64::try_from(days)
+        .ok()
+        .and_then(datetime_format::civil_from_days)
+        .ok_or_else(|| Fail::invalid(message.to_owned()))?;
+    let rest = micros.rem_euclid(MICROS_PER_DAY);
+    let seconds_of_day = (rest / MICROS_PER_SECOND) as u32;
+    let microseconds = (rest % MICROS_PER_SECOND) as u32;
+    let utc = PyTzInfo::utc(py)?;
+    PyDateTime::new(
+        py,
+        date.year,
+        date.month,
+        date.day,
+        (seconds_of_day / 3600) as u8,
+        ((seconds_of_day / 60) % 60) as u8,
+        (seconds_of_day % 60) as u8,
+        microseconds,
+        Some(&utc),
+    )
+    .map(|value| value.into_any())
+    .map_err(|err| overflow_failure(py, err, message))
+}
+
+pub(crate) fn timestamp_payload(seconds: i64, nanos: u32) -> ([u8; 12], usize) {
+    let mut payload = [0_u8; 12];
     if seconds >> 34 == 0 {
         let packed = (u64::from(nanos) << 34) | seconds.cast_unsigned();
         if packed >> 32 == 0 {
-            return (packed as u32).to_be_bytes().to_vec();
+            payload[..4].copy_from_slice(&(packed as u32).to_be_bytes());
+            return (payload, 4);
         }
-        return packed.to_be_bytes().to_vec();
+        payload[..8].copy_from_slice(&packed.to_be_bytes());
+        return (payload, 8);
     }
-    let mut payload = nanos.to_be_bytes().to_vec();
-    payload.extend_from_slice(&seconds.to_be_bytes());
-    payload
+    payload[..4].copy_from_slice(&nanos.to_be_bytes());
+    payload[4..].copy_from_slice(&seconds.to_be_bytes());
+    (payload, 12)
 }
 
 pub(crate) fn date_from_text<'py>(py: Python<'py>, text: &str) -> Outcome<Bound<'py, PyAny>> {
@@ -164,13 +197,6 @@ pub(crate) fn fixed_timezone<'py>(py: Python<'py>, minutes: i32) -> PyResult<Bou
     let tzinfo = PyTzInfo::fixed_offset(py, PyDelta::new(py, 0, minutes * 60, 0, true)?)?;
     cache.set_item(minutes, &tzinfo)?;
     Ok(tzinfo)
-}
-
-pub(crate) fn temporal_text(obj: &Bound<'_, PyAny>) -> PyResult<String> {
-    let mut storage = [0_u8; 40];
-    let mut buf = datetime_format::TextBuf::new(&mut storage);
-    temporal_text_into(obj, &mut buf)?;
-    Ok(buf.as_str().to_owned())
 }
 
 #[inline]

@@ -1,5 +1,3 @@
-use smallvec::SmallVec;
-
 use pyo3::{
     Bound, PyAny, PyResult, Python,
     exceptions::PyTypeError,
@@ -7,6 +5,7 @@ use pyo3::{
     prelude::PyAnyMethods,
     types::{PyDict, PyDictMethods, PyList, PyListMethods, PyTuple},
 };
+use smallvec::SmallVec;
 
 use crate::common::{
     failure::LengthRule,

@@ -1,5 +1,3 @@
-use smallvec::{SmallVec, smallvec};
-
 use pyo3::{
     Bound, PyAny, PyErr, PyResult, Python,
     exceptions::PyKeyError,
@@ -7,6 +5,7 @@ use pyo3::{
     prelude::PyDictMethods,
     types::{PyAnyMethods, PyDict, PyString, PyStringMethods, PyTuple, PyTupleMethods, PyType},
 };
+use smallvec::{SmallVec, smallvec};
 
 use crate::common::{
     failure::LengthRule,
@@ -173,7 +172,7 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
         entries: &Entries<'a>,
         plan: &StructPlan,
     ) -> Outcome<FieldValues<'py>> {
-        let mut latest_entry: SmallVec<[Option<usize>; 8]> = smallvec![None; plan.fields.len()];
+        let mut latest_entry: SmallVec<[Option<usize>; 16]> = smallvec![None; plan.fields.len()];
         for (entry, (key, _)) in entries.items.iter().enumerate() {
             if let Some(&slot) = plan.slot_by_name.get(key.as_ref()) {
                 latest_entry[slot] = Some(entry);

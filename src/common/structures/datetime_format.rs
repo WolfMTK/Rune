@@ -398,6 +398,27 @@ pub(crate) fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
+pub(crate) fn civil_from_days(days: i64) -> Option<Date> {
+    if !(-719_162..=2_932_896).contains(&days) {
+        return None;
+    }
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    Some(Date {
+        year: year as i32,
+        month: month as u8,
+        day: day as u8,
+    })
+}
+
 pub(crate) fn total_micros(days: i32, seconds: i32, microseconds: i32) -> i128 {
     i128::from(days) * MICROS_PER_DAY
         + i128::from(seconds) * MICROS_PER_SECOND

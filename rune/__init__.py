@@ -2,8 +2,9 @@ from rune import rune as rune  # isort: skip
 
 from rune import json, msgpack, structs, toml, yaml
 from rune._conversion import to_builtins
+from rune.exceptions import DecodeError, EncodeError, ValidationError
 from rune.meta import Meta
-from rune.rune import DecodeError, EncodeError, Raw, ValidationError, convert
+from rune.rune import Raw, convert
 from rune.schema import schema as _schema
 from rune.schema import schema_components as _schema_components
 from rune.struct import NODEFAULT, Struct, StructMeta, defstruct, field

@@ -5,7 +5,6 @@ use pyo3::{
     prelude::PyAnyMethods,
     types::{PyDict, PyDictMethods, PyList, PyListMethods, PyTuple},
 };
-use smallvec::SmallVec;
 
 use crate::common::{
     failure::LengthRule,
@@ -60,7 +59,6 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         calls_user_code: bool,
     ) -> Decoded<'py> {
         let py = self.py;
-        let container = array.container.bind(py);
         if W::BINARY && matches!(array.output, ArrayOutput::List) {
             return self.decode_binary_list(array, calls_user_code);
         }
@@ -71,6 +69,9 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
             Length::exactly(array.items.len())
         };
         let start = self.items.len();
+        if !array.is_variadic {
+            self.items.reserve(array.items.len());
+        }
         let items_in_key = match array.output {
             ArrayOutput::List => false,
             ArrayOutput::Tuple => self.in_key,
@@ -92,7 +93,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         Ok(match array.output {
             ArrayOutput::List => PyList::new(py, items)?.into_any(),
             ArrayOutput::Tuple => PyTuple::new(py, items)?.into_any(),
-            ArrayOutput::Converted => container.call1((PyList::new(py, items)?,))?,
+            ArrayOutput::Converted => array.container.bind(py).call1((PyList::new(py, items)?,))?,
         })
     }
 
@@ -139,6 +140,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
             Some(keys) => self.decode_text_entries(len, keys, values),
         }
     }
+
     #[inline(never)]
     fn decode_text_entries(
         &mut self,
@@ -157,6 +159,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         self.wire.leave();
         Ok(dict.into_any())
     }
+
     #[inline(never)]
     fn decode_binary_entries(
         &mut self,
@@ -173,6 +176,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         self.wire.leave();
         Ok(dict.into_any())
     }
+
     pub(crate) fn decode_entries(
         &mut self,
         len: Option<usize>,
@@ -199,6 +203,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         self.wire.leave();
         Ok(dict.into_any())
     }
+
     pub(crate) fn decode_frozendict(
         &mut self,
         class: &Bound<'py, PyAny>,
@@ -209,20 +214,29 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         let dict = self.decode_dict(keys, key, values)?;
         Ok(class.call1((dict,))?)
     }
+
     pub(crate) fn decode_named_tuple(
         &mut self,
         tuple: &TuplePlan,
         calls_user_code: bool,
     ) -> Decoded<'py> {
         self.expect_kind(kind::ARRAY, "array", kind::container_name)?;
-        let mut values = SmallVec::<[Bound<'py, PyAny>; 8]>::with_capacity(tuple.fields.len());
-        self.decode_sequence(&tuple.length(), calls_user_code, |this, index| {
-            values.push(this.decode_node(tuple.fields[index])?);
+        let start = self.items.len();
+        self.items.reserve(tuple.fields.len());
+        let decoded = self.decode_sequence(&tuple.length(), calls_user_code, |this, index| {
+            let value = this.decode_node(tuple.fields[index])?;
+            this.items.push(value);
             Ok(())
-        })?;
+        });
+        if let Err(fail) = decoded {
+            self.items.truncate(start);
+            return Err(fail);
+        }
+        let args = PyTuple::new(self.py, self.items.drain(start..))?;
         let class = tuple.class.bind(self.py);
-        Ok(class.call1(PyTuple::new(self.py, values)?)?)
+        Ok(class.call1(args)?)
     }
+
     fn insert_entry(
         &self,
         dict: &Bound<'py, PyDict>,

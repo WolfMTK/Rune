@@ -5,7 +5,7 @@ use pyo3::{
     exceptions::PyValueError,
     intern,
     prelude::PyAnyMethods,
-    types::{PyTuple, PyType, PyTypeMethods},
+    types::{PyTuple, PyTupleMethods, PyType, PyTypeMethods},
 };
 
 use crate::{
@@ -78,7 +78,11 @@ pub(crate) fn parametrized_identity(
     ty: &Bound<'_, PyAny>,
 ) -> PyResult<String> {
     let mut identity = format!("{:p}[", class.as_ptr());
-    for (i, arg) in type_args(ty)?.iter().enumerate() {
+    let Some(args) = type_args(ty)? else {
+        identity.push(']');
+        return Ok(identity);
+    };
+    for (i, arg) in args.iter_borrowed().enumerate() {
         if i > 0 {
             identity.push(',');
         }

@@ -7,7 +7,7 @@ use pyo3::{
     prelude::{PyAnyMethods, PyDictMethods},
     types::{
         PyBool, PyBoolMethods, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet, PyString,
-        PyStringMethods, PyTuple, PyType,
+        PyStringMethods, PyTuple, PyTupleMethods, PyType,
     },
 };
 
@@ -744,7 +744,17 @@ pub(crate) fn union_kind(ty: &Bound<'_, PyAny>) -> PyResult<UnionKind> {
             return union_kind(&type_arg_or_any(ty, 0)?);
         }
         if is_literal_origin(&origin)? {
-            return Ok(value_kind(&type_args(ty)?, IntPlain, StrPlain));
+            return Ok(match type_args(ty)? {
+                Some(values) => value_kind(
+                    &values
+                        .iter_borrowed()
+                        .map(|value| value.to_owned())
+                        .collect::<Vec<_>>(),
+                    IntPlain,
+                    StrPlain,
+                ),
+                None => Other,
+            });
         }
         if is_plain_or_typeddict(&origin)? {
             return Ok(Dict);

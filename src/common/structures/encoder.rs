@@ -803,12 +803,15 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
             return Ok(Vec::new());
         };
         let mut plans = Vec::new();
-        for ty in type_args(annotation.bind(py))? {
-            if !is_struct_class(&ty)? {
-                continue;
+        if let Some(args) = type_args(annotation.bind(py))? {
+            for ty in args.iter_borrowed() {
+                if !is_struct_class(&ty)? {
+                    continue;
+                }
+                let ty = ty.to_owned();
+                let layout = self.cached_layout(ty.cast::<PyType>()?, false)?;
+                plans.push((ty.as_ptr() as usize, layout));
             }
-            let layout = self.cached_layout(ty.cast::<PyType>()?, false)?;
-            plans.push((ty.as_ptr() as usize, layout));
         }
         Ok(plans)
     }

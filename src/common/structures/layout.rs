@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 use pyo3::{
     Bound, Py, PyAny, PyResult, Python, intern,
     prelude::{PyAnyMethods, PyDictMethods, PyStringMethods},
-    types::{PyByteArray, PyDict, PyList, PySet, PyString},
+    types::{PyByteArray, PyDict, PyList, PySet, PyString, PyTupleMethods},
 };
 
 use crate::{
@@ -61,14 +61,16 @@ impl Field {
         {
             let mut target = None;
             let mut multiple = false;
-            for arg in type_args(&ty)? {
-                if arg.is_none() {
-                    optional = true;
-                } else if target.is_some() {
-                    multiple = true;
-                    break;
-                } else {
-                    target = Some(arg);
+            if let Some(args) = type_args(&ty)? {
+                for arg in args.iter_borrowed() {
+                    if arg.is_none() {
+                        optional = true;
+                    } else if target.is_some() {
+                        multiple = true;
+                        break;
+                    } else {
+                        target = Some(arg.to_owned());
+                    }
                 }
             }
             if !multiple && let Some(target) = target {
@@ -200,10 +202,11 @@ pub(crate) struct Slot {
 impl Slot {
     fn new(py: Python<'_>, field: &Field, offset: isize) -> PyResult<Self> {
         let list_annotation = if field.hint == FieldHint::List {
-            type_args(field.ty.bind(py))?
-                .into_iter()
-                .next()
-                .map(Bound::unbind)
+            type_args(field.ty.bind(py))?.and_then(|args| {
+                args.iter_borrowed()
+                    .next()
+                    .map(|arg| arg.to_owned().unbind())
+            })
         } else {
             None
         };

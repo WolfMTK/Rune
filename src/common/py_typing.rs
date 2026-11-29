@@ -2,7 +2,7 @@ use pyo3::{
     Bound, Py, PyAny, PyResult, PyTypeInfo, Python, intern,
     prelude::PyAnyMethods,
     sync::PyOnceLock,
-    types::{PyType, PyTypeMethods},
+    types::{PyString, PyStringMethods, PyTuple, PyType, PyTypeMethods},
 };
 
 use crate::common::macros::cached_objects;
@@ -119,15 +119,15 @@ pub(crate) fn type_origin<'py>(ty: &Bound<'py, PyAny>) -> PyResult<Option<Bound<
     }
 }
 
-pub(crate) fn type_args<'py>(ty: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+pub(crate) fn type_args<'py>(ty: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyTuple>>> {
     if ty.is_instance_of::<PyType>() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let args = match alias_kind(ty)? {
         AliasKind::Parametrized | AliasKind::Union => ty.getattr(intern!(ty.py(), "__args__"))?,
         AliasKind::Other => get_args(ty.py())?.call1((ty,))?,
     };
-    args.try_iter()?.collect()
+    Ok(Some(args.cast_into::<PyTuple>()?))
 }
 
 pub(crate) fn origin_or_self<'py>(ty: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
@@ -136,13 +136,23 @@ pub(crate) fn origin_or_self<'py>(ty: &Bound<'py, PyAny>) -> PyResult<Bound<'py,
 
 pub(crate) fn type_name(ty: &Bound<'_, PyAny>) -> PyResult<String> {
     let py = ty.py();
-    let target = origin_or_self(ty)?;
-    let name: String = target.getattr(intern!(py, "__name__"))?.extract()?;
-    let module: String = target.getattr(intern!(py, "__module__"))?.extract()?;
-    if module == "collections" {
-        return Ok(format!("{module}.{name}"));
+    let origin = type_origin(ty)?;
+    let target = origin.as_ref().unwrap_or(ty);
+    let name_object = target
+        .getattr(intern!(py, "__name__"))?
+        .cast_into::<PyString>()?;
+    let name = name_object.to_str()?;
+    let module_object = target
+        .getattr(intern!(py, "__module__"))?
+        .cast_into::<PyString>()?;
+    let module = module_object.to_str()?;
+    if module != "collections" {
+        return Ok(name.to_owned());
     }
-    Ok(name)
+    let mut result = String::with_capacity("collections.".len() + name.len());
+    result.push_str("collections.");
+    result.push_str(name);
+    Ok(result)
 }
 
 pub(crate) fn is_typevar(ty: &Bound<'_, PyAny>) -> PyResult<bool> {
@@ -174,12 +184,12 @@ pub(crate) fn is_unset_type(ty: &Bound<'_, PyAny>) -> PyResult<bool> {
 }
 
 pub(crate) fn is_dataclass_class(ty: &Bound<'_, PyAny>) -> PyResult<bool> {
-    let class = if ty.is_instance_of::<PyType>() {
-        ty.clone()
+    let py = ty.py();
+    if ty.is_instance_of::<PyType>() {
+        ty.hasattr(intern!(py, "__dataclass_fields__"))
     } else {
-        ty.get_type().into_any()
-    };
-    class.hasattr(intern!(ty.py(), "__dataclass_fields__"))
+        ty.get_type().hasattr(intern!(py, "__dataclass_fields__"))
+    }
 }
 
 pub(crate) fn is_typeddict_class(ty: &Bound<'_, PyAny>) -> PyResult<bool> {

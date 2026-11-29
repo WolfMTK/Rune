@@ -1,4 +1,5 @@
 use pyo3::{
+    Bound, PyResult,
     prelude::{PyAnyMethods, PyBytesMethods},
     types::{PyBytes, PyInt, PyMemoryView, PySlice, PyTuple},
 };
@@ -41,25 +42,39 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
             Err(err) => Err(err.into()),
         }
     }
+
+    fn owner_memoryview(&mut self) -> PyResult<&Bound<'py, PyMemoryView>> {
+        if self.owner_view.is_none() {
+            let view = {
+                let owner = self.owner.as_ref().expect("owner is missing");
+                PyMemoryView::from(owner.as_any())?
+            };
+            self.owner_view = Some(view);
+        }
+        Ok(self.owner_view.as_ref().expect("owner view is missing"))
+    }
+
     #[inline(never)]
     fn decode_untyped_ext(&mut self, code: i8, data: &[u8]) -> Decoded<'py> {
         let py = self.py;
         if code == TIMESTAMP_EXT_CODE {
             return datetime_from_timestamp(py, data);
         }
-        let Some(hook) = &self.ext_hook else {
+        if self.ext_hook.is_none() {
             return Ok(Ext::create(py, code, data)?);
-        };
+        }
         let view = match &self.owner {
             Some(owner) => {
                 let start = data.as_ptr() as usize - owner.as_bytes().as_ptr() as usize;
                 let slice = PySlice::new(py, start as isize, (start + data.len()) as isize, 1);
-                PyMemoryView::from(owner.as_any())?.get_item(slice)?
+                self.owner_memoryview()?.get_item(slice)?
             }
             None => PyMemoryView::from(PyBytes::new(py, data).as_any())?.into_any(),
         };
+        let hook = self.ext_hook.as_ref().expect("ext hook is missing");
         Ok(hook.call1((code, view))?)
     }
+
     #[inline(never)]
     fn decode_hooked_float(&mut self) -> Decoded<'py> {
         let Some(text) = self.wire.read_number_text()? else {
@@ -71,6 +86,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         hook.call1((text,))
             .map_err(|err| Fail::from_hook(self.py, err))
     }
+
     fn decode_untyped_array(&mut self, len: Option<usize>) -> Decoded<'py> {
         self.wire.enter()?;
         if !self.in_key {
@@ -83,6 +99,9 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
             return Ok(list.finish());
         }
         let start = self.items.len();
+        if let Some(len) = len {
+            self.items.reserve(len);
+        }
         self.each_item(len, 0, |this, _| {
             let item = this.decode_any()?;
             this.items.push(item);
@@ -91,6 +110,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         self.wire.leave();
         Ok(PyTuple::new(self.py, self.items.drain(start..))?.into_any())
     }
+
     fn decode_untyped_map(&mut self, len: Option<usize>) -> Decoded<'py> {
         self.wire.enter()?;
         self.decode_entries(len, None, None)

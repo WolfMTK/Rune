@@ -1,4 +1,7 @@
-use pyo3::{Bound, PyAny, Python, types::PyBytes};
+use pyo3::{
+    Bound, PyAny, Python,
+    types::{PyBytes, PyMemoryView},
+};
 use smallvec::SmallVec;
 
 use crate::common::{
@@ -21,6 +24,7 @@ pub(crate) struct Converter<'p, 'py, W> {
     pub(crate) float_hook: Option<&'p Bound<'py, PyAny>>,
     pub(crate) ext_hook: Option<&'p Bound<'py, PyAny>>,
     pub(crate) owner: Option<&'p Bound<'py, PyBytes>>,
+    pub(crate) owner_view: Option<Bound<'py, PyMemoryView>>,
     pub(crate) in_key: bool,
     pub(crate) wire: W,
     pub(crate) keys: KeyCache,
@@ -42,6 +46,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
             float_hook: core.hooks.float_hook.borrow(py),
             ext_hook: core.hooks.ext_hook.borrow(py),
             owner,
+            owner_view: None,
             in_key: false,
             wire,
             keys: KeyCache,

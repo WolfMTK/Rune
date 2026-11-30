@@ -4,7 +4,7 @@ use pyo3::{
     intern,
     prelude::{PyAnyMethods, PyDictMethods},
     sync::PyOnceLock,
-    types::{PyDict, PyFrozenSet, PyInt, PyString, PyType},
+    types::{PyDict, PyFrozenSet, PyInt, PyString, PyTupleMethods, PyType},
 };
 
 use crate::{
@@ -44,7 +44,11 @@ pub(crate) fn enum_cache<'py>(ty: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyD
 }
 
 pub(crate) fn literal_cache<'py>(ty: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
-    let values = type_args(ty)?;
+    let Some(values) = type_args(ty)? else {
+        return Err(PyTypeError::new_err(
+            "Literal types must have at least one item",
+        ));
+    };
     if values.is_empty() {
         return Err(PyTypeError::new_err(
             "Literal types must have at least one item",
@@ -52,8 +56,8 @@ pub(crate) fn literal_cache<'py>(ty: &Bound<'py, PyAny>) -> PyResult<Bound<'py, 
     }
     get_or_build(ty, "Literal", true, || {
         let cache = PyDict::new(ty.py());
-        values.iter().try_for_each(|value| {
-            validate_literal_value(value)?;
+        values.iter_borrowed().try_for_each(|value| {
+            validate_literal_value(&value)?;
             cache.set_item((value.get_type(), value), value)
         })?;
         Ok(cache)

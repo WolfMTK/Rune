@@ -3,7 +3,10 @@ use pyo3::{
     exceptions::PyTypeError,
     intern,
     prelude::{PyAnyMethods, PyDictMethods},
-    types::{PyDict, PyFrozenSet, PyList, PyNone, PySet, PyString, PyStringMethods, PyTuple},
+    types::{
+        PyDict, PyFrozenSet, PyList, PyNone, PySet, PyString, PyStringMethods, PyTuple,
+        PyTupleMethods,
+    },
 };
 
 use crate::{
@@ -20,13 +23,13 @@ use crate::{
         raw::raw_type,
         structures::{
             enums::{
-                AbstractContainer, BytesType, Constraint, ConstraintSubject, Constructor,
-                Insertion, Primitive, Shape,
+                AbstractContainer, ArrayOutput, BytesType, Constraint, ConstraintSubject,
+                Constructor, Insertion, Primitive, Shape,
             },
             layout::{StructLayout, TupleLayout},
             plan::{
-                ArrayPlan, ConstraintSet, EnumPlan, FieldPlan, LiteralPlan, Node, StructPlan,
-                TuplePlan, UnionMember, UnionPlan,
+                ArrayPlan, ConstraintSet, EnumPlan, FieldDecode, FieldPlan, GcMode, LiteralPlan,
+                Node, StructPlan, TuplePlan, UnionMember, UnionPlan,
             },
         },
         types::{NodeId, RuneMap, TagIndex},
@@ -156,11 +159,11 @@ impl<'py> Compiler<'py> {
         base: &Bound<'py, PyAny>,
     ) -> PyResult<Option<Shape>> {
         if self.is_array_type(base)? {
-            let args = type_args(ty)?;
-            let item = match args.len() {
-                0 => self.compile(any(self.py)?)?,
-                1 => self.compile(&args[0])?,
-                _ => self.union_item(ty, args)?,
+            let item = match type_args(ty)? {
+                None => self.compile(any(self.py)?)?,
+                Some(args) if args.is_empty() => self.compile(any(self.py)?)?,
+                Some(args) if args.len() == 1 => self.compile(&args.get_item(0)?)?,
+                Some(args) => self.union_item(ty, &args)?,
             };
             return Ok(Some(Shape::Array(ArrayPlan::new(
                 vec![item],
@@ -244,9 +247,14 @@ impl<'py> Compiler<'py> {
         &mut self,
         ty: &Bound<'py, PyAny>,
     ) -> PyResult<(Option<NodeId>, NodeId, NodeId)> {
-        let mut args = type_args(ty)?.into_iter();
-        let key = args.next();
-        let values = match args.next() {
+        let args = type_args(ty)?;
+        let key = args
+            .as_ref()
+            .and_then(|args| args.iter_borrowed().next().map(|arg| arg.to_owned()));
+        let values = match args
+            .as_ref()
+            .and_then(|args| args.iter_borrowed().nth(1).map(|arg| arg.to_owned()))
+        {
             Some(values) => self.compile(&values)?,
             None => self.compile(any(self.py)?)?,
         };
@@ -279,14 +287,11 @@ impl<'py> Compiler<'py> {
             AbstractContainer::Set => self.py.get_type::<PySet>(),
             AbstractContainer::Mapping => self.py.get_type::<PyDict>(),
         };
-        let mut args = type_args(ty)?;
-        let concrete = match args.len() {
-            0 => concrete.into_any(),
-            1 => {
-                let arg = args.pop();
-                concrete.get_item(arg)?
-            }
-            _ => concrete.get_item(PyTuple::new(self.py, args)?)?,
+        let concrete = match type_args(ty)? {
+            None => concrete.into_any(),
+            Some(args) if args.is_empty() => concrete.into_any(),
+            Some(args) if args.len() == 1 => concrete.get_item(args.get_item(0)?)?,
+            Some(args) => concrete.get_item(&args)?,
         };
         let inner = self.compile(&concrete)?;
         Ok(match container {
@@ -349,24 +354,20 @@ impl<'py> Compiler<'py> {
     }
 
     fn tuple(&mut self, ty: &Bound<'py, PyAny>, base: Bound<'py, PyAny>) -> PyResult<Shape> {
-        let mut args = type_args(ty)?;
-        let is_bare = args.is_empty()
+        let args = type_args(ty)?;
+        let is_bare = args.as_ref().is_none_or(|args| args.is_empty())
             && (is_type::<PyTuple>(ty) || !ty.hasattr(intern!(self.py, "__args__"))?);
         let is_variadic = if is_bare {
             true
-        } else if matches!(
-            args.as_slice(),
-            [_, ellipsis] if ellipsis.is(self.py.Ellipsis())
-        ) {
-            args.pop();
-            true
         } else {
-            false
+            let args = args.as_ref().expect("non-bare tuple has arguments");
+            args.len() == 2 && args.get_item(1)?.is(self.py.Ellipsis())
         };
         let items = if is_bare {
             vec![self.compile(any(self.py)?)?]
         } else {
-            self.compile_all(&args)?
+            let args = args.as_ref().expect("non-bare tuple has arguments");
+            self.compile_all(args, args.len() - usize::from(is_variadic))?
         };
         Ok(Shape::Array(ArrayPlan::new(items, is_variadic, base)))
     }
@@ -386,6 +387,43 @@ impl<'py> Compiler<'py> {
         }))
     }
 
+    fn gc_mode(&self, fields: &[FieldPlan]) -> GcMode {
+        if fields
+            .iter()
+            .any(|field| field.is_required && self.always_tracked(field.node))
+        {
+            GcMode::AlwaysTracked
+        } else if fields.iter().all(|field| self.always_untracked(field.node)) {
+            GcMode::AlwaysUntracked
+        } else {
+            GcMode::Scan
+        }
+    }
+
+    fn always_tracked(&self, id: NodeId) -> bool {
+        match &self.nodes[id].shape {
+            Shape::Array(array) => matches!(array.output, ArrayOutput::List),
+            Shape::Dict { .. } => true,
+            Shape::Constrained { inner, .. } => self.always_tracked(*inner),
+            _ => false,
+        }
+    }
+
+    fn always_untracked(&self, id: NodeId) -> bool {
+        match &self.nodes[id].shape {
+            Shape::Primitive(_) | Shape::Literal(_) => true,
+            Shape::Union(union) => {
+                union.tagged.is_empty()
+                    && union
+                        .plain
+                        .iter()
+                        .all(|member| self.always_untracked(member.node))
+            }
+            Shape::Constrained { inner, .. } => self.always_untracked(*inner),
+            _ => false,
+        }
+    }
+
     fn structure(&mut self, member: &TaggedMember<'py>) -> PyResult<StructPlan> {
         let ty = &member.ty;
         let layout = StructLayout::load(ty, &member.class)?;
@@ -400,8 +438,11 @@ impl<'py> Compiler<'py> {
             .into_iter()
             .zip(&info.get().field_defaults)
             .map(|(field, default)| {
+                let node = self.compile(field.ty.bind(self.py))?;
+                let hint = FieldDecode::of(&self.nodes, node);
                 Ok(FieldPlan {
-                    node: self.compile(field.ty.bind(self.py))?,
+                    node,
+                    hint,
                     is_required: default.is_none(),
                     default: None,
                     name: field.name,
@@ -420,22 +461,17 @@ impl<'py> Compiler<'py> {
                 type_name(ty)?
             )));
         }
-
         let min_array_length = fields
             .iter()
             .rposition(|field| field.is_required)
             .map_or(0, |last_required| last_required + 1);
-
-        // Можно переместить settings, поскольку layout больше не нужен.
         let settings = layout.settings;
-
         let has_str_tag = settings
             .tag
             .as_ref()
             .is_some_and(|tag| tag.bind(self.py).is_instance_of::<PyString>());
-
         let constructor = Constructor::detect(ty, &member.class)?;
-
+        let gc_mode = self.gc_mode(&fields);
         Ok(StructPlan {
             target: ty.clone().unbind(),
             slot_by_name,
@@ -447,6 +483,7 @@ impl<'py> Compiler<'py> {
             array_like: settings.array_like,
             forbid_unknown_fields: settings.forbid_unknown_fields,
             constructor,
+            gc_mode,
             tag_index,
         })
     }
@@ -463,8 +500,11 @@ impl<'py> Compiler<'py> {
                 let (field_ty, is_required, default): (Bound<'py, PyAny>, bool, Bound<'py, PyAny>) =
                     entry.extract()?;
                 let key = key.cast_into::<PyString>()?;
+                let node = self.compile(&field_ty)?;
+                let hint = FieldDecode::of(&self.nodes, node);
                 Ok(FieldPlan {
-                    node: self.compile(&field_ty)?,
+                    node,
+                    hint,
                     name: key.to_str()?.into(),
                     key: key.unbind(),
                     is_required,
@@ -486,6 +526,7 @@ impl<'py> Compiler<'py> {
                     .map(Bound::unbind),
             }
         };
+        let gc_mode = self.gc_mode(&fields);
         Ok(StructPlan {
             target: ty.clone().unbind(),
             slot_by_name,
@@ -497,6 +538,7 @@ impl<'py> Compiler<'py> {
             array_like: false,
             forbid_unknown_fields: false,
             constructor,
+            gc_mode,
             tag_index: None,
         })
     }
@@ -504,12 +546,13 @@ impl<'py> Compiler<'py> {
     fn union_item(
         &mut self,
         ty: &Bound<'py, PyAny>,
-        args: Vec<Bound<'py, PyAny>>,
+        args: &Bound<'py, PyTuple>,
     ) -> PyResult<NodeId> {
         let any = any(self.py)?;
-        if args.iter().any(|arg| arg.is(any)) {
+        if args.iter_borrowed().any(|arg| arg.is(any)) {
             return self.compile(any);
         }
+        let args = args.iter_borrowed().map(|arg| arg.to_owned()).collect();
         let shape = Shape::Union(self.union_plan(args)?);
         let accepted_kinds = shape.accepted_kinds(self.lax);
         let calls_user_code = shape.calls_user_code(self.has_hook);
@@ -666,8 +709,12 @@ impl<'py> Compiler<'py> {
         Ok(Some(index.finish()))
     }
 
-    fn compile_all(&mut self, types: &[Bound<'py, PyAny>]) -> PyResult<Vec<NodeId>> {
-        types.iter().map(|ty| self.compile(ty)).collect()
+    fn compile_all(&mut self, types: &Bound<'py, PyTuple>, len: usize) -> PyResult<Vec<NodeId>> {
+        types
+            .iter_borrowed()
+            .take(len)
+            .map(|ty| self.compile(&ty))
+            .collect()
     }
 }
 
@@ -719,9 +766,11 @@ pub(crate) fn accepts_unset(ty: &Bound<'_, PyAny>) -> PyResult<bool> {
         return Ok(false);
     };
     if is_union_origin(&origin)? {
-        for arg in type_args(ty)? {
-            if accepts_unset(&arg)? {
-                return Ok(true);
+        if let Some(args) = type_args(ty)? {
+            for arg in args.iter_borrowed() {
+                if accepts_unset(&arg)? {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)

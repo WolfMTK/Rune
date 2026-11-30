@@ -149,6 +149,23 @@ impl Writer for JsonWriter {
         self.needs_separator = false;
     }
 
+    fn write_base64_key(&mut self, data: &[u8]) {
+        if self.needs_separator {
+            self.out.push(b',');
+        }
+        self.needs_separator = false;
+        self.out.push(b'"');
+        let start = self.out.len();
+        let encoded_len = data.len().div_ceil(3) * 4;
+        self.out.resize(start + encoded_len, 0);
+        if STANDARD.encode_slice(data, &mut self.out[start..]).is_err() {
+            self.out.truncate(start);
+            self.out.extend_from_slice(STANDARD.encode(data).as_bytes());
+        }
+        self.out.push(b'"');
+        self.out.push(b':');
+    }
+
     fn write_key_unescaped(&mut self, name: &str) {
         let bytes = name.as_bytes();
         self.out.reserve(bytes.len() + 4);
@@ -462,7 +479,6 @@ impl<'a> Parser<'a> {
 
     #[inline(always)]
     fn parse_key(&mut self) -> Result<Text<'a>, ParseError> {
-        self.skip_whitespace();
         match self.peek() {
             Some(b'"') => {}
             None => return Err(self.error("truncated")),
@@ -471,7 +487,6 @@ impl<'a> Parser<'a> {
         let key = self.parse_string()?;
         self.skip_whitespace();
         self.expect(b':', "expected ':'")?;
-        self.skip_whitespace();
         Ok(key)
     }
 
@@ -479,7 +494,7 @@ impl<'a> Parser<'a> {
     fn parse_string(&mut self) -> Result<Text<'a>, ParseError> {
         self.position += 1;
         let start = self.position;
-        let (prefix, mut ascii) = plain_prefix(self.rest());
+        let (prefix, ascii) = plain_prefix(self.rest());
         self.position += prefix;
         let first = &self.text[start..self.position];
         match self.peek() {
@@ -495,6 +510,12 @@ impl<'a> Parser<'a> {
             Some(b'\\') => {}
             Some(_) => return Err(self.error("invalid character")),
         }
+        self.parse_escaped(first, ascii)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn parse_escaped(&mut self, first: &'a str, mut ascii: bool) -> Result<Text<'a>, ParseError> {
         let mut out = owned_string(first.len() + 8);
         out.push_str(first);
         loop {
@@ -512,9 +533,9 @@ impl<'a> Parser<'a> {
                 Some(b'"') => {
                     self.position += 1;
                     return Ok(if ascii {
-                        Text::OwnedAscii(PooledString(out))
+                        Text::OwnedAscii(PooledString(Some(Box::new(out))))
                     } else {
-                        Text::Owned(PooledString(out))
+                        Text::Owned(PooledString(Some(Box::new(out))))
                     });
                 }
                 Some(b'\\') => {}

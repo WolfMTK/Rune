@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 use pyo3::{
     Bound, Py, PyAny, PyResult, Python, intern,
     prelude::{PyAnyMethods, PyDictMethods, PyStringMethods},
-    types::{PyByteArray, PyDict, PyList, PySet, PyString},
+    types::{PyByteArray, PyDict, PyList, PySet, PyString, PyTupleMethods},
 };
 
 use crate::{
@@ -11,8 +11,9 @@ use crate::{
         cache::{cached_fields, plain_fields},
         classes::{has_generated_new, struct_field_pairs, struct_info},
         py_typing::{
-            date, datetime, is_enum_class, is_type, is_union_origin, resolve_generic_fields,
-            resolve_namedtuple_fields, time, timedelta, type_args, type_origin,
+            date, datetime, is_enum_class, is_literal_origin, is_type, is_union_origin,
+            resolve_generic_fields, resolve_namedtuple_fields, time, timedelta, type_args,
+            type_origin,
         },
         r#struct::{FieldDefault, StructInfo},
         structures::compiler::accepts_unset,
@@ -42,6 +43,7 @@ pub(crate) struct Field {
     pub(crate) accepts_unset: bool,
     pub(crate) hint: FieldHint,
     pub(crate) hint_type: Option<usize>,
+    pub(crate) plain_str: bool,
     pub(crate) optional: bool,
     pub(crate) default: Option<Py<PyAny>>,
     pub(crate) default_type: Option<usize>,
@@ -61,19 +63,35 @@ impl Field {
         {
             let mut target = None;
             let mut multiple = false;
-            for arg in type_args(&ty)? {
-                if arg.is_none() {
-                    optional = true;
-                } else if target.is_some() {
-                    multiple = true;
-                    break;
-                } else {
-                    target = Some(arg);
+            if let Some(args) = type_args(&ty)? {
+                for arg in args.iter_borrowed() {
+                    if arg.is_none() {
+                        optional = true;
+                    } else if target.is_some() {
+                        multiple = true;
+                        break;
+                    } else {
+                        target = Some(arg.to_owned());
+                    }
                 }
             }
             if !multiple && let Some(target) = target {
                 value_ty = target;
             }
+        }
+        let mut plain_str = false;
+        if let Some(origin) = type_origin(&value_ty)?
+            && is_literal_origin(&origin)?
+            && let Some(args) = type_args(&value_ty)?
+            && args
+                .iter_borrowed()
+                .all(|arg| arg.is_exact_instance_of::<PyString>())
+        {
+            plain_str = args.iter_borrowed().all(|arg| {
+                arg.cast::<PyString>()
+                    .is_ok_and(|text| text.to_str().is_ok_and(is_plain_key))
+            });
+            value_ty = py.get_type::<PyString>().into_any();
         }
         let hint = if is_type::<pyo3::types::PyString>(&value_ty) {
             FieldHint::Str
@@ -116,6 +134,7 @@ impl Field {
             ty: ty.unbind(),
             hint,
             hint_type,
+            plain_str,
             optional,
             default: None,
             default_type: None,
@@ -185,6 +204,7 @@ pub(crate) struct Slot {
     pub(crate) accepts_unset: bool,
     pub(crate) hint: FieldHint,
     pub(crate) hint_type: Option<usize>,
+    pub(crate) plain_str: bool,
     pub(crate) optional: bool,
     pub(crate) default: Option<Py<PyAny>>,
     pub(crate) default_type: Option<usize>,
@@ -200,10 +220,11 @@ pub(crate) struct Slot {
 impl Slot {
     fn new(py: Python<'_>, field: &Field, offset: isize) -> PyResult<Self> {
         let list_annotation = if field.hint == FieldHint::List {
-            type_args(field.ty.bind(py))?
-                .into_iter()
-                .next()
-                .map(Bound::unbind)
+            type_args(field.ty.bind(py))?.and_then(|args| {
+                args.iter_borrowed()
+                    .next()
+                    .map(|arg| arg.to_owned().unbind())
+            })
         } else {
             None
         };
@@ -213,6 +234,7 @@ impl Slot {
             accepts_unset: field.accepts_unset,
             hint: field.hint,
             hint_type: field.hint_type,
+            plain_str: field.plain_str,
             optional: field.optional,
             default: field.default.as_ref().map(|default| default.clone_ref(py)),
             default_type: field.default_type,
@@ -235,6 +257,7 @@ pub(crate) struct StructLayout {
     pub(crate) slots: Option<Box<[Slot]>>,
     pub(crate) tag_key_plain: bool,
     pub(crate) json_prefix: Option<Box<[u8]>>,
+    pub(crate) binary_tag: Option<Box<[u8]>>,
 }
 
 fn is_plain_key(text: &str) -> bool {
@@ -299,6 +322,7 @@ impl StructLayout {
             slots: None,
             tag_key_plain,
             json_prefix: None,
+            binary_tag: None,
         }
     }
 
@@ -316,6 +340,12 @@ impl StructLayout {
         };
         let settings = StructSettings::of_class(class)?;
         let json_prefix = json_prefix(ty.py(), &settings)?;
+        let binary_tag = match &settings.tag {
+            Some(tag) if tag.bind(ty.py()).is_exact_instance_of::<PyString>() => Some(
+                MsgpackWriter::encoded_string(tag.bind(ty.py()).cast::<PyString>()?.to_str()?),
+            ),
+            _ => None,
+        };
         if let Some(info) = &settings.info {
             let info = info.get();
             for (field, name) in fields.iter_mut().zip(&info.encode_names) {
@@ -344,6 +374,7 @@ impl StructLayout {
         Ok(Self {
             slots,
             json_prefix,
+            binary_tag,
             ..Self::new(fields, settings)
         })
     }

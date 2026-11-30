@@ -8,7 +8,7 @@ use pyo3::{
     prelude::{PyAnyMethods, PyStringMethods},
     types::{
         PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyMemoryView,
-        PyNone, PySet, PyString, PyTuple,
+        PyNone, PySet, PyString, PyTuple, PyType,
     },
 };
 
@@ -306,7 +306,7 @@ impl Primitive {
 pub(crate) enum Constructor {
     Direct {
         info: Py<StructInfo>,
-        class: Py<PyAny>,
+        class: Py<PyType>,
         alias: Option<Py<PyAny>>,
         post_init: Option<Py<PyAny>>,
     },
@@ -331,7 +331,7 @@ impl Constructor {
         }
         Ok(Self::Direct {
             info: struct_info(class)?.unbind(),
-            class: class.clone().unbind(),
+            class: class.cast::<PyType>()?.clone().unbind(),
             alias,
             post_init: class
                 .getattr_opt(intern!(py, "__post_init__"))?

@@ -6,7 +6,7 @@ use pyo3::{
     exceptions::PyValueError,
     intern,
     prelude::PyAnyMethods,
-    types::{PyDict, PyDictMethods, PyString},
+    types::{PyBytes, PyDict, PyDictMethods, PyString, PyStringMethods},
 };
 use uuid::Uuid;
 
@@ -18,7 +18,7 @@ use crate::{
         reader::{Reader, Text, kind},
         structures::{
             converter::decode::Converter,
-            enums::{Primitive, Scalar, Shape},
+            enums::{BytesType, Primitive, Scalar, Shape},
             errors::Fail,
             plan::{EnumPlan, LiteralPlan, UnionPlan},
             temporal::{date_from_text, datetime_from_text, time_from_text, timedelta_from_text},
@@ -30,7 +30,6 @@ use crate::{
 };
 
 struct CachedKey {
-    key: Box<str>,
     hash: u64,
     value: Py<PyString>,
 }
@@ -57,13 +56,12 @@ impl KeyCache {
             let slot = hash as usize & (MAX_CACHED_KEYS - 1);
             if let Some(found) = &cache[slot]
                 && found.hash == hash
-                && found.key.as_ref() == key.as_ref()
+                && found.value.bind(py).to_str()? == key.as_ref()
             {
                 return Ok(found.value.bind(py).clone());
             }
             let created = string_from_read_text(py, key)?;
             cache[slot] = Some(CachedKey {
-                key: key.as_ref().into(),
                 hash,
                 value: created.clone().unbind(),
             });
@@ -76,6 +74,32 @@ fn key_hash(key: &str) -> u64 {
     let mut hasher = rustc_hash::FxHasher::default();
     hasher.write(key.as_bytes());
     hasher.finish()
+}
+
+fn decode_base64<'py>(py: Python<'py>, key: &str, output: BytesType) -> Outcome<Bound<'py, PyAny>> {
+    if matches!(output, BytesType::Bytes) {
+        let mut len = base64::decoded_len_estimate(key.len());
+        if key.len().is_multiple_of(4) {
+            let padding = usize::from(key.ends_with('=')) + usize::from(key.ends_with("=="));
+            len = len.saturating_sub(padding);
+        }
+        return PyBytes::new_with(py, len, |buffer| {
+            STANDARD
+                .decode_slice(key.as_bytes(), buffer)
+                .map(|_| ())
+                .map_err(|_| PyValueError::new_err(INVALID_BASE64))
+        })
+        .map(|value| value.into_any())
+        .map_err(Fail::from);
+    }
+    output
+        .create(
+            py,
+            &STANDARD
+                .decode(key.as_bytes())
+                .map_err(|_| Fail::invalid(INVALID_BASE64.to_owned()))?,
+        )
+        .map_err(Fail::from)
 }
 
 impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
@@ -117,12 +141,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
             Shape::DateTime => datetime_from_text(py, key)?,
             Shape::TimeDelta => timedelta_from_text(py, key)?,
             Shape::Decimal => decimal_from_text(py, key)?,
-            Shape::Bytes(output) => output.create(
-                py,
-                &STANDARD
-                    .decode(key.as_bytes())
-                    .map_err(|_| Fail::invalid(INVALID_BASE64.to_owned()))?,
-            )?,
+            Shape::Bytes(output) => decode_base64(py, key, *output)?,
             Shape::Custom(base) => {
                 let raw = string_from_text(py, key)?.into_any();
                 return self.finish_custom(node.ty.bind(py), base.bind(py), raw);

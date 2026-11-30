@@ -2,10 +2,9 @@
 
 use crate::{
     constants::{
-        EXPONENT_MINUS_FIVE, EXPONENT_MINUS_FIVE_PREFIX, HEX_DIGITS, JSON_WORD_SIZE,
-        SCIENTIFIC_NOTATION_START,
+        EXPONENT_MINUS_FIVE, EXPONENT_MINUS_FIVE_PREFIX, HEX_DIGITS, SCIENTIFIC_NOTATION_START,
     },
-    json::helpers::{is_special_byte, special_byte_mask},
+    json::helpers::plain_prefix,
 };
 
 #[inline(always)]
@@ -14,15 +13,6 @@ pub(crate) fn push_byte_reserved(out: &mut Vec<u8>, byte: u8) {
     unsafe {
         *out.as_mut_ptr().add(len) = byte;
         out.set_len(len + 1);
-    }
-}
-
-#[inline(always)]
-fn push_word_reserved(out: &mut Vec<u8>, word: u64) {
-    let len = out.len();
-    unsafe {
-        std::ptr::write_unaligned(out.as_mut_ptr().add(len).cast(), word.to_le_bytes());
-        out.set_len(len + JSON_WORD_SIZE);
     }
 }
 
@@ -81,36 +71,20 @@ fn write_with_exponent_minus_five(out: &mut Vec<u8>, text: &[u8], is_negative: b
 pub(crate) fn write_escaped(out: &mut Vec<u8>, value: &str) {
     let bytes = value.as_bytes();
     out.reserve(bytes.len() + 2);
-    out.push(b'"');
+    out.push(b'\x22');
     let mut start = 0;
-    while let Some(chunk) = bytes[start..].first_chunk::<JSON_WORD_SIZE>() {
-        let mask = special_byte_mask(u64::from_le_bytes(*chunk));
-        if mask == 0 {
-            push_word_reserved(out, u64::from_le_bytes(*chunk));
-            start += JSON_WORD_SIZE;
-            continue;
+    loop {
+        let (prefix, _) = plain_prefix(&bytes[start..]);
+        let end = start + prefix;
+        push_bytes_reserved(out, &bytes[start..end]);
+        if end == bytes.len() {
+            break;
         }
-        let index = start + mask.trailing_zeros() as usize / JSON_WORD_SIZE;
-        if is_special_byte(bytes[index]) {
-            out.reserve(bytes.len() - index + 7);
-            push_bytes_reserved(out, &bytes[start..index]);
-            write_escape_sequence(out, bytes[index]);
-            start = index + 1;
-        } else {
-            push_bytes_reserved(out, &bytes[start..index + 1]);
-            start = index + 1;
-        }
+        out.reserve(bytes.len() - end + 7);
+        write_escape_sequence(out, bytes[end]);
+        start = end + 1;
     }
-    for (offset, &byte) in bytes.iter().enumerate().skip(start) {
-        if is_special_byte(byte) {
-            out.reserve(bytes.len() - offset + 7);
-            push_bytes_reserved(out, &bytes[start..offset]);
-            write_escape_sequence(out, byte);
-            start = offset + 1;
-        }
-    }
-    push_bytes_reserved(out, &bytes[start..]);
-    out.push(b'"');
+    out.push(b'\x22');
 }
 
 fn write_escape_sequence(out: &mut Vec<u8>, byte: u8) {

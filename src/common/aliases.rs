@@ -1,6 +1,9 @@
 use pyo3::{
-    Bound, PyAny, PyResult, exceptions::PyRecursionError, intern, prelude::PyAnyMethods,
-    types::PyType,
+    Bound, PyAny, PyResult,
+    exceptions::PyRecursionError,
+    intern,
+    prelude::PyAnyMethods,
+    types::{PyTupleMethods, PyType},
 };
 
 use crate::common::py_typing::{
@@ -36,15 +39,17 @@ pub(crate) fn resolve_type_aliases<'py>(ty: &Bound<'py, PyAny>) -> PyResult<Boun
 }
 
 pub(crate) fn union_members<'py>(ty: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    let args = type_args(ty)?;
+    let Some(args) = type_args(ty)? else {
+        return Ok(Vec::new());
+    };
     if !args
         .iter()
         .filter(|ty| !ty.is_instance_of::<PyType>())
         .try_fold(false, |found, ty| {
-            type_alias_of(ty).map(|alias| found || alias.is_some())
+            type_alias_of(&ty).map(|alias| found || alias.is_some())
         })?
     {
-        return Ok(args);
+        return Ok(args.iter_borrowed().map(|arg| arg.to_owned()).collect());
     }
     let mut members = Vec::with_capacity(args.len());
     let mut expanding = Vec::new();
@@ -66,7 +71,10 @@ fn collect_union_member<'py>(
     let value = expand_type_alias(&ty)?;
     enter_type_alias(expanding, &alias)?;
     let value_members = match type_origin(&value)? {
-        Some(origin) if is_union_origin(&origin)? => type_args(&value)?,
+        Some(origin) if is_union_origin(&origin)? => match type_args(&value)? {
+            Some(args) => args.iter_borrowed().map(|arg| arg.to_owned()).collect(),
+            None => Vec::new(),
+        },
         _ => vec![value],
     };
     for member in value_members {
@@ -94,7 +102,8 @@ pub(crate) fn type_arg_or_any<'py>(
     ty: &Bound<'py, PyAny>,
     index: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
-    match type_args(ty)?.into_iter().nth(index) {
+    match type_args(ty)?.and_then(|args| args.iter_borrowed().nth(index).map(|arg| arg.to_owned()))
+    {
         Some(arg) => Ok(arg),
         None => any(ty.py()).cloned(),
     }

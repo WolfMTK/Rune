@@ -97,6 +97,16 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         first_index: usize,
         mut decode_item: impl FnMut(&mut Self, usize) -> Outcome<()>,
     ) -> Outcome<()> {
+        if !length.restricts() {
+            self.each_item(array.len, first_index, |this, index| {
+                decode_item(this, index).map_err(|fail| {
+                    let fail = fail.at(PathSegment::Index(index));
+                    this.prefer_length_error(fail, array.len, length, array.start)
+                })
+            })?;
+            self.wire.leave();
+            return Ok(());
+        }
         let known_len = match array.len {
             None if must_count_first => {
                 let count = self.count_items(array.start)?;

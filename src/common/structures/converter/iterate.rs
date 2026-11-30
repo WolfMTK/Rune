@@ -29,6 +29,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         }
         Ok(index)
     }
+
     pub(crate) fn each_entry(
         &mut self,
         len: Option<usize>,
@@ -46,6 +47,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         }
         Ok(index)
     }
+
     pub(crate) fn each_key(
         &mut self,
         len: Option<usize>,
@@ -58,6 +60,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         }
         Ok(())
     }
+
     pub(crate) fn open_array(&mut self) -> Outcome<OpenArray> {
         let len = self.wire.enter_array()?;
         Ok(OpenArray {
@@ -65,13 +68,16 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
             start: self.wire.checkpoint(),
         })
     }
+
     pub(crate) fn skip(&mut self) -> Outcome<()> {
         Ok(self.wire.skip_value()?)
     }
+
     fn count_items(&mut self, start: Checkpoint) -> Outcome<usize> {
         self.wire.restore(start);
         self.each_item(None, 0, |this, _| this.skip())
     }
+
     fn prefer_length_error(
         &mut self,
         fail: Fail,
@@ -88,6 +94,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
             Err(other) => other,
         }
     }
+
     pub(crate) fn decode_items(
         &mut self,
         array: &OpenArray,
@@ -134,6 +141,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         self.wire.leave();
         Ok(())
     }
+
     pub(crate) fn decode_sequence(
         &mut self,
         length: &Length,

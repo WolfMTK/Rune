@@ -28,9 +28,11 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
     pub(crate) fn decode_date(&mut self) -> Decoded<'py> {
         self.read_temporal_text("date", date_from_text)
     }
+
     pub(crate) fn decode_time(&mut self) -> Decoded<'py> {
         self.read_temporal_text("time", time_from_text)
     }
+
     pub(crate) fn decode_timedelta(&mut self, accepted: u16) -> Decoded<'py> {
         let py = self.py;
         self.expect_kind(accepted, "duration", kind::container_name)?;
@@ -45,6 +47,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         };
         timedelta_from_text(py, &text)
     }
+
     #[inline(always)]
     pub(crate) fn decode_datetime(&mut self, accepted: u16) -> Decoded<'py> {
         let py = self.py;
@@ -70,6 +73,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         };
         datetime_from_text(py, &text)
     }
+
     pub(crate) fn decode_uuid(&mut self) -> Decoded<'py> {
         let py = self.py;
         let found = self.expect_kind(kind::STR | kind::BYTES, "UUID", kind::name)?;
@@ -92,6 +96,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         kwargs.set_item(intern!(py, "int"), u128::from_be_bytes(bytes))?;
         Ok(uuid(py)?.call((), Some(&kwargs))?)
     }
+
     fn read_temporal_text(
         &mut self,
         expected: &str,

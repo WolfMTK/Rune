@@ -185,7 +185,7 @@ pub(crate) fn timedelta_from_text<'py>(py: Python<'py>, text: &str) -> Outcome<B
     Ok(PyDelta::new(py, days, seconds, microseconds, false)?.into_any())
 }
 
-pub(crate) fn fixed_timezone<'py>(py: Python<'py>, minutes: i32) -> PyResult<Bound<'py, PyTzInfo>> {
+pub(crate) fn fixed_timezone(py: Python, minutes: i32) -> PyResult<Bound<PyTzInfo>> {
     if minutes == 0 {
         return PyTzInfo::utc(py).map(|value| value.to_owned());
     }

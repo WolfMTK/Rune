@@ -145,6 +145,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         };
         Ok(value)
     }
+
     fn decode_literal_key(
         &mut self,
         literal: &LiteralPlan,
@@ -169,6 +170,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         };
         Err(invalid_enum_value(&raw)?)
     }
+
     fn decode_enum_key(
         &mut self,
         ty: &Bound<'py, PyAny>,
@@ -190,6 +192,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
             Err(err) => Err(err.into()),
         }
     }
+
     fn decode_union_key(&mut self, union: &UnionPlan, key: &str) -> Outcome<Bound<'py, PyAny>> {
         let py = self.py;
         let mut last = Fail::mismatch("union", "str");

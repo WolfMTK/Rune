@@ -17,6 +17,7 @@ fn push_unique(names: &mut Vec<String>, name: String) {
         names.push(name);
     }
 }
+
 fn literal_name(literal: &LiteralPlan) -> String {
     let kinds = literal.accepted_kinds();
     [
@@ -31,6 +32,7 @@ fn literal_name(literal: &LiteralPlan) -> String {
     .collect::<Vec<_>>()
     .join(" | ")
 }
+
 fn container_name(plan: &StructPlan) -> &'static str {
     if plan.array_like { "array" } else { "object" }
 }
@@ -46,15 +48,18 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
             }
         }
     }
+
     pub(crate) fn base_shape(&self, id: NodeId) -> &'p Shape {
         &self.plan.node(self.base(id)).shape
     }
+
     pub(crate) fn union_of(&self, id: NodeId) -> Option<&'p UnionPlan> {
         match self.base_shape(id) {
             Shape::Union(union) => Some(union),
             _ => None,
         }
     }
+
     pub(crate) fn find(&self, id: NodeId, test: impl Fn(&Shape) -> bool) -> Option<NodeId> {
         match self.union_of(id) {
             Some(union) => union
@@ -65,9 +70,11 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
             None => test(self.base_shape(id)).then_some(id),
         }
     }
+
     pub(crate) fn tagged_group(&self, id: NodeId) -> Option<&'p UnionPlan> {
         self.union_of(id).filter(|union| !union.tagged.is_empty())
     }
+
     pub(crate) fn accepts_none(&self, id: NodeId) -> bool {
         self.union_of(id).is_some_and(|union| union.accepts_none)
             || self
@@ -78,6 +85,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
                 })
                 .is_some()
     }
+
     pub(crate) fn constrain(&self, id: NodeId, value: Bound<'py, PyAny>) -> Decoded<'py> {
         match &self.plan.node(id).shape {
             Shape::Constrained {
@@ -93,9 +101,11 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
             _ => Ok(value),
         }
     }
+
     pub(crate) fn mismatch(&self, id: NodeId, got: &str) -> Outcome<Fail> {
         Ok(Fail::mismatch(&self.expected(id)?, got))
     }
+
     pub(crate) fn expected(&self, id: NodeId) -> PyResult<String> {
         let py = self.py;
         Ok(match self.base_shape(id) {

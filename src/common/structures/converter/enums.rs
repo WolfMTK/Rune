@@ -31,6 +31,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         }
         Err(self.invalid_enum_value()?)
     }
+
     pub(crate) fn find_literal(
         &mut self,
         literal: &LiteralPlan,
@@ -56,6 +57,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
             .ok()
             .and_then(|value| literal.find(self.py, &Scalar::Int(value))))
     }
+
     fn invalid_lax_int(&mut self) -> Outcome<Fail> {
         let Scalar::Str(text) = self.wire.read_scalar()? else {
             unreachable!("kind is checked as str above")
@@ -66,10 +68,12 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         }
         Ok(invalid_enum_value(&lax::integer(self.py, text)?)?)
     }
+
     pub(crate) fn invalid_enum_value(&mut self) -> Outcome<Fail> {
         let raw = self.decode_any()?;
         Ok(invalid_enum_value(&raw)?)
     }
+
     #[inline(always)]
     pub(crate) fn decode_enum(
         &mut self,

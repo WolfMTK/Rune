@@ -344,6 +344,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
         let value = plan.instantiate(self.py, values)?;
         self.constrain(member, value)
     }
+
     pub(crate) fn convert_dict(&mut self, obj: &Bound<'py, PyAny>, id: NodeId) -> Decoded<'py> {
         let py = self.py;
         if let Some(member) = self.find(id, |shape| matches!(shape, Shape::Dict { .. })) {

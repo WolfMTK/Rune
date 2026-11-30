@@ -27,7 +27,8 @@ use crate::{
             errors::{Fail, number_out_of_range},
             temporal::{datetime_from_epoch, duration_from_seconds},
             values::{
-                big_integer_as_float, custom_value, decimal_from_text, string_from_read_text,
+                big_integer_as_float, custom_value, decimal_from_text, decode_base64_bytes,
+                string_from_read_text,
             },
         },
         types::{Decoded, NodeId},
@@ -75,6 +76,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
             (_, scalar) => Ok(scalar.to_py_checked(self.py)?),
         }
     }
+
     pub(crate) fn decode_decimal(&mut self, ty: &Bound<'py, PyAny>) -> Decoded<'py> {
         let py = self.py;
         self.expect_kind(kind::NUMBER_OR_STR, ty, kind::name)?;
@@ -89,6 +91,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         };
         Ok(decimal.call1((argument,))?)
     }
+
     pub(crate) fn decode_bytes(&mut self, output: BytesType) -> Decoded<'py> {
         let (wire_kind, expected) = if W::BINARY {
             (kind::BYTES, "bytes")
@@ -97,6 +100,15 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         };
         self.expect_kind(wire_kind, expected, kind::name)?;
         let data = match self.wire.read_scalar()? {
+            Scalar::Str(text) if matches!(output, BytesType::Bytes) => {
+                return decode_base64_bytes(self.py, &text).map_err(|err| {
+                    if err.is_instance_of::<PyValueError>(self.py) {
+                        Fail::invalid(INVALID_BASE64.to_owned())
+                    } else {
+                        Fail::from(err)
+                    }
+                });
+            }
             Scalar::Bytes(data) => data,
             Scalar::Str(text) => Cow::Owned(
                 STANDARD
@@ -107,6 +119,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         };
         Ok(output.create(self.py, &data)?)
     }
+
     pub(crate) fn decode_raw(&mut self) -> Decoded<'py> {
         let span = self.wire.read_raw()?;
         Ok(match &self.owner {
@@ -114,6 +127,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
             None => Raw::create(self.py, &self.wire.bytes[span])?,
         })
     }
+
     pub(crate) fn decode_ext(&mut self) -> Decoded<'py> {
         self.expect_kind(kind::EXT, "ext", kind::name)?;
         let Scalar::Ext { code, data } = self.wire.read_scalar()? else {
@@ -121,6 +135,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         };
         Ok(Ext::create(self.py, code, data)?)
     }
+
     pub(crate) fn decode_custom(
         &mut self,
         ty: &Bound<'py, PyAny>,
@@ -129,6 +144,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         let raw = self.decode_any()?;
         self.finish_custom(ty, base, raw)
     }
+
     pub(crate) fn finish_custom(
         &self,
         ty: &Bound<'py, PyAny>,
@@ -146,6 +162,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
         }
         Err(self.mismatch(id, "null")?)
     }
+
     pub(crate) fn convert_bool(&self, obj: &Bound<'py, PyAny>, id: NodeId) -> Decoded<'py> {
         if let Some(member) = self.find(id, |shape| {
             matches!(shape, Shape::Primitive(Primitive::Bool))
@@ -163,6 +180,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
         }
         Err(self.mismatch(id, "bool")?)
     }
+
     pub(crate) fn convert_int(&mut self, obj: &Bound<'py, PyAny>, id: NodeId) -> Decoded<'py> {
         let py = self.py;
         let exact = if obj.is_exact_instance_of::<PyInt>() {
@@ -205,6 +223,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
         }
         Err(self.mismatch(id, "int")?)
     }
+
     pub(crate) fn int_choice(&self, number: &Bound<'py, PyAny>, member: NodeId) -> Decoded<'py> {
         let py = self.py;
         let node = self.plan.node(self.base(member));
@@ -236,6 +255,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
         };
         self.constrain(member, value)
     }
+
     pub(crate) fn convert_float(&mut self, obj: &Bound<'py, PyAny>, id: NodeId) -> Decoded<'py> {
         let py = self.py;
         if let Some(member) = self.find(id, |shape| {
@@ -265,6 +285,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
         }
         Err(self.mismatch(id, "float")?)
     }
+
     pub(crate) fn convert_decimal(&mut self, obj: &Bound<'py, PyAny>, id: NodeId) -> Decoded<'py> {
         if let Some(member) = self.find(id, |shape| matches!(shape, Shape::Decimal)) {
             return self.constrain(member, obj.clone());
@@ -280,6 +301,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
         }
         Err(self.mismatch(id, "decimal")?)
     }
+
     pub(crate) fn convert_enum_member(&self, obj: &Bound<'py, PyAny>, id: NodeId) -> Decoded<'py> {
         let class = obj.get_type();
         let same_class = self
@@ -296,6 +318,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
             None => Err(self.mismatch(id, &type_name_of(obj))?),
         }
     }
+
     pub(crate) fn convert_instance(
         &self,
         obj: &Bound<'py, PyAny>,
@@ -308,6 +331,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
             None => Err(self.mismatch(id, got)?),
         }
     }
+
     pub(crate) fn convert_custom(&self, obj: &Bound<'py, PyAny>, member: NodeId) -> Decoded<'py> {
         let py = self.py;
         let node = self.plan.node(self.base(member));
@@ -322,6 +346,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
         )?;
         self.constrain(member, value)
     }
+
     pub(crate) fn convert_bytes(
         &mut self,
         obj: &Bound<'py, PyAny>,

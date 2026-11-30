@@ -1,16 +1,20 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pyo3::{
     Bound, PyAny, PyResult, Python,
-    exceptions::PyArithmeticError,
+    exceptions::{PyArithmeticError, PyValueError},
     ffi,
     prelude::{PyAnyMethods, PyStringMethods},
-    types::{PyFloat, PyString},
+    types::{PyBytes, PyFloat, PyString},
 };
 
-use crate::common::{
-    py_typing::{decimal_type, type_name},
-    reader::Text,
-    structures::errors::Fail,
-    types::{Decoded, Outcome},
+use crate::{
+    common::{
+        py_typing::{decimal_type, type_name},
+        reader::Text,
+        structures::errors::Fail,
+        types::{Decoded, Outcome},
+    },
+    constants::INVALID_BASE64,
 };
 
 #[inline(always)]
@@ -54,6 +58,21 @@ fn string_from_parts<'py>(
         );
         Ok(value)
     }
+}
+
+pub(crate) fn decode_base64_bytes<'py>(py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyAny>> {
+    let mut len = base64::decoded_len_estimate(key.len());
+    if key.len().is_multiple_of(4) {
+        let padding = usize::from(key.ends_with('=')) + usize::from(key.ends_with("=="));
+        len = len.saturating_sub(padding);
+    }
+    PyBytes::new_with(py, len, |buffer| {
+        STANDARD
+            .decode_slice(key.as_bytes(), buffer)
+            .map(|_| ())
+            .map_err(|_| PyValueError::new_err(INVALID_BASE64))
+    })
+    .map(|value| value.into_any())
 }
 
 pub(crate) fn custom_value<'py>(

@@ -90,6 +90,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
             return Ok(self.type_cache[slot].1.clone());
         }
         if let Some(kind) = Kind::from_exact_instance(obj) {
+            self.type_cache[slot] = (key, kind.clone());
             return Ok(kind);
         }
         let kind = match self

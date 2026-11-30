@@ -27,7 +27,8 @@ use crate::{
             errors::{Fail, number_out_of_range},
             temporal::{datetime_from_epoch, duration_from_seconds},
             values::{
-                big_integer_as_float, custom_value, decimal_from_text, string_from_read_text,
+                big_integer_as_float, custom_value, decimal_from_text, decode_base64_bytes,
+                string_from_read_text,
             },
         },
         types::{Decoded, NodeId},
@@ -97,6 +98,15 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         };
         self.expect_kind(wire_kind, expected, kind::name)?;
         let data = match self.wire.read_scalar()? {
+            Scalar::Str(text) if matches!(output, BytesType::Bytes) => {
+                return decode_base64_bytes(self.py, &text).map_err(|err| {
+                    if err.is_instance_of::<PyValueError>(self.py) {
+                        Fail::invalid(INVALID_BASE64.to_owned())
+                    } else {
+                        Fail::from(err)
+                    }
+                });
+            }
             Scalar::Bytes(data) => data,
             Scalar::Str(text) => Cow::Owned(
                 STANDARD

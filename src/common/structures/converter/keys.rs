@@ -6,7 +6,7 @@ use pyo3::{
     exceptions::PyValueError,
     intern,
     prelude::PyAnyMethods,
-    types::{PyBytes, PyDict, PyDictMethods, PyString, PyStringMethods},
+    types::{PyDict, PyDictMethods, PyString, PyStringMethods},
 };
 use uuid::Uuid;
 
@@ -22,7 +22,9 @@ use crate::{
             errors::Fail,
             plan::{EnumPlan, LiteralPlan, UnionPlan},
             temporal::{date_from_text, datetime_from_text, time_from_text, timedelta_from_text},
-            values::{decimal_from_text, string_from_read_text, string_from_text},
+            values::{
+                decimal_from_text, decode_base64_bytes, string_from_read_text, string_from_text,
+            },
         },
         types::{NodeId, Outcome},
     },
@@ -78,19 +80,7 @@ fn key_hash(key: &str) -> u64 {
 
 fn decode_base64<'py>(py: Python<'py>, key: &str, output: BytesType) -> Outcome<Bound<'py, PyAny>> {
     if matches!(output, BytesType::Bytes) {
-        let mut len = base64::decoded_len_estimate(key.len());
-        if key.len().is_multiple_of(4) {
-            let padding = usize::from(key.ends_with('=')) + usize::from(key.ends_with("=="));
-            len = len.saturating_sub(padding);
-        }
-        return PyBytes::new_with(py, len, |buffer| {
-            STANDARD
-                .decode_slice(key.as_bytes(), buffer)
-                .map(|_| ())
-                .map_err(|_| PyValueError::new_err(INVALID_BASE64))
-        })
-        .map(|value| value.into_any())
-        .map_err(Fail::from);
+        return decode_base64_bytes(py, key).map_err(Fail::from);
     }
     output
         .create(

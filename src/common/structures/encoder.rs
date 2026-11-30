@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use parking_lot::Mutex;
 use pyo3::{
     Borrowed, Bound, Py, PyAny, PyErr, PyResult, Python,
+    buffer::PyUntypedBuffer,
     exceptions::{
         PyKeyError, PyOverflowError, PyRecursionError, PyRuntimeError, PyTypeError, PyValueError,
     },
@@ -286,8 +286,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
             }
             Kind::Bytes => {
                 let data = buffer_bytes(key.py(), key)?;
-                self.writer
-                    .write_key(Token::Str(&STANDARD.encode(data.as_bytes())));
+                self.writer.write_base64_key(data.as_bytes());
                 Ok(())
             }
             Kind::Unknown => self.encode_hooked_key(key),
@@ -341,12 +340,21 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
     }
 
     #[cold]
+    #[allow(clippy::undocumented_unsafe_blocks)]
     fn encode_bytes_like(&mut self, obj: &Bound<'py, PyAny>) -> PyResult<()> {
-        if let Ok(value) = obj.cast::<PyByteArray>() {
-            self.writer.write_bytes(&value.to_vec());
+        let buffer = PyUntypedBuffer::get(obj)?;
+        if buffer.is_c_contiguous() {
+            let data = if buffer.len_bytes() == 0 {
+                &[]
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(buffer.buf_ptr().cast::<u8>(), buffer.len_bytes())
+                }
+            };
+            self.writer.write_bytes(data);
         } else {
-            let value = obj.call_method0(intern!(obj.py(), "tobytes"))?;
-            self.writer.write_bytes(value.cast::<PyBytes>()?.as_bytes());
+            let value = buffer_bytes(obj.py(), obj)?;
+            self.writer.write_bytes(value.as_bytes());
         }
         Ok(())
     }
@@ -542,9 +550,12 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
     }
 
     #[inline(never)]
-    fn encode_sorted_map(&mut self, pairs: &Bound<'py, PyList>) -> PyResult<()> {
-        for pair in pairs.iter() {
-            let key = pair.get_item(0)?;
+    fn encode_sorted_map(
+        &mut self,
+        mapping: &Bound<'py, PyAny>,
+        keys: &Bound<'py, PyList>,
+    ) -> PyResult<()> {
+        for key in keys.iter() {
             if !key.is_instance_of::<PyString>() {
                 return Err(PyTypeError::new_err(format!(
                     "Only dicts with str keys can be encoded with `order`, got key {}",
@@ -552,11 +563,10 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
                 )));
             }
         }
-        pairs.sort()?;
-        self.encode_container(Token::MapStart(pairs.len()), |encoder| {
-            for pair in pairs.iter() {
-                let key = pair.get_item(0)?;
-                let value = pair.get_item(1)?;
+        keys.sort()?;
+        self.encode_container(Token::MapStart(keys.len()), |encoder| {
+            for key in keys.iter() {
+                let value = mapping.get_item(&key)?;
                 let kind = encoder.kind_of(&key)?;
                 encoder.encode_as::<true>(&key, kind)?;
                 encoder.encode(&value)?;
@@ -568,7 +578,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
     #[allow(clippy::undocumented_unsafe_blocks)]
     fn encode_dict(&mut self, dict: &Bound<'py, PyDict>) -> PyResult<()> {
         if self.order.sorts_containers() {
-            return self.encode_sorted_map(&dict.items());
+            return self.encode_sorted_map(dict.as_any(), &dict.keys());
         }
         let py = dict.py();
         self.encode_container(Token::MapStart(dict.len()), |encoder| {
@@ -598,11 +608,12 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
 
     #[inline(never)]
     fn encode_frozendict(&mut self, frozendict: &Bound<'py, PyAny>) -> PyResult<()> {
-        let items = frozendict.call_method0(intern!(frozendict.py(), "items"))?;
         if self.order.sorts_containers() {
-            let pairs = collect_list(&items)?;
-            return self.encode_sorted_map(&pairs);
+            let keys = frozendict.call_method0(intern!(frozendict.py(), "keys"))?;
+            let keys = collect_list(&keys)?;
+            return self.encode_sorted_map(frozendict, &keys);
         }
+        let items = frozendict.call_method0(intern!(frozendict.py(), "items"))?;
         self.encode_container(Token::MapStart(frozendict.len()?), |encoder| {
             for item in items.try_iter()? {
                 let (key, value) = item?.extract::<(Bound<'py, PyAny>, Bound<'py, PyAny>)>()?;
@@ -733,7 +744,11 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
                 self.writer.write_key(Token::Str(&settings.tag_field));
             }
             let tag = tag.bind(py);
-            if tag.is_exact_instance_of::<PyString>() {
+            if W::BINARY
+                && let Some(encoded) = &layout.binary_tag
+            {
+                self.writer.write_raw(encoded);
+            } else if tag.is_exact_instance_of::<PyString>() {
                 self.writer
                     .write_str(py_string_value(tag.cast::<PyString>()?)?);
             } else {
@@ -827,8 +842,12 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
         }
         match slot.hint {
             FieldHint::Str => {
-                self.writer
-                    .write_str(py_string_value(value.cast::<PyString>()?)?);
+                let text = py_string_value(value.cast::<PyString>()?)?;
+                if slot.plain_str {
+                    self.writer.write_temporal(text);
+                } else {
+                    self.writer.write_str(text);
+                }
             }
             FieldHint::Int => match int_token(value) {
                 Ok(IntegerToken::Int(int)) => self.writer.write_int(int),
@@ -916,8 +935,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
         let settings = &layout.settings;
         let own_fields = instance_fields(obj, layout)?;
         let fields = own_fields.as_deref().unwrap_or(layout.fields.as_ref());
-        let mut entries: Vec<(&str, Bound<'py, PyAny>)> =
-            Vec::with_capacity(fields.len() + usize::from(settings.tag.is_some()));
+        let mut entries: SmallVec<[(&str, Bound<'py, PyAny>); 16]> = SmallVec::new();
         if let Some(tag) = &settings.tag {
             entries.push((settings.tag_field.as_str(), tag.bind(py).clone()));
         }

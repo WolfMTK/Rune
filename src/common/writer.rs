@@ -1,5 +1,7 @@
 use std::cell::RefCell;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+
 use crate::{common::structures::enums::Token, constants::INITIAL_CAPACITY};
 
 const MAX_POOLED_BUFFERS: usize = 8;
@@ -72,6 +74,10 @@ pub(crate) trait Writer: Default {
 
     fn write_str_key(&mut self, value: &str) {
         self.write_key(Token::Str(value));
+    }
+
+    fn write_base64_key(&mut self, data: &[u8]) {
+        self.write_key(Token::Str(&STANDARD.encode(data)));
     }
 
     fn write_key_unescaped(&mut self, name: &str) {

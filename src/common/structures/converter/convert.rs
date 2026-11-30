@@ -3,7 +3,7 @@ use pyo3::{
     exceptions::{PyRecursionError, PyTypeError},
     prelude::PyAnyMethods,
     pyfunction,
-    types::{PyByteArray, PyBytes, PyMemoryView, PyNone, PyType},
+    types::{PyByteArray, PyBytes, PyMemoryView, PyNone, PyTuple, PyTupleMethods, PyType},
 };
 
 use crate::{
@@ -52,13 +52,10 @@ pub(crate) fn convert<'py>(
     } else {
         0
     };
-    let ty = if r#type.is_none() {
-        py.get_type::<PyNone>().into_any()
-    } else {
-        r#type.clone()
-    };
-    validate_type(&ty)?;
-    let plan = Plan::compile(&ty, hook.get(py).is_some(), !strict)?;
+    let none_type = r#type.is_none().then(|| py.get_type::<PyNone>().into_any());
+    let ty = none_type.as_ref().unwrap_or(r#type);
+    validate_type(ty)?;
+    let plan = Plan::compile(ty, hook.get(py).is_some(), !strict)?;
     let mut converter = ObjectConverter {
         py,
         plan: &plan,
@@ -78,40 +75,50 @@ fn builtin_mask(py: Python<'_>, types: Option<&Bound<'_, PyAny>>) -> PyResult<u1
     let Some(types) = types.filter(|types| !types.is_none()) else {
         return Ok(0);
     };
+    let mut mask = 0;
+    if types.is_exact_instance_of::<PyTuple>() {
+        let tuple = types.cast::<PyTuple>()?;
+        for item in tuple.iter_borrowed() {
+            mask |= builtin_type_mask_item(py, &item)?;
+        }
+        return Ok(mask);
+    }
     let items = types
         .try_iter()
         .map_err(|_| PyTypeError::new_err(INVALID_BUILTIN_TYPES))?;
-    let mut mask = 0;
     for item in items {
-        let item = item?;
-        mask |= if is_type::<PyBytes>(&item) {
-            BUILTIN_BYTES
-        } else if is_type::<PyByteArray>(&item) {
-            BUILTIN_BYTEARRAY
-        } else if is_type::<PyMemoryView>(&item) {
-            BUILTIN_MEMORYVIEW
-        } else if item.is(datetime(py)?) {
-            BUILTIN_DATETIME
-        } else if item.is(date(py)?) {
-            BUILTIN_DATE
-        } else if item.is(time(py)?) {
-            BUILTIN_TIME
-        } else if item.is(timedelta(py)?) {
-            BUILTIN_TIMEDELTA
-        } else if item.is(uuid(py)?) {
-            BUILTIN_UUID
-        } else if item.is(decimal_type(py)?) {
-            BUILTIN_DECIMAL
-        } else if !item.is_instance_of::<PyType>() {
-            return Err(PyTypeError::new_err(INVALID_BUILTIN_TYPES));
-        } else {
-            return Err(PyTypeError::new_err(format!(
-                "Cannot treat {} as a builtin type",
-                item.repr()?
-            )));
-        };
+        mask |= builtin_type_mask_item(py, &item?)?;
     }
     Ok(mask)
+}
+
+fn builtin_type_mask_item(py: Python<'_>, item: &Bound<'_, PyAny>) -> PyResult<u16> {
+    if is_type::<PyBytes>(item) {
+        Ok(BUILTIN_BYTES)
+    } else if is_type::<PyByteArray>(item) {
+        Ok(BUILTIN_BYTEARRAY)
+    } else if is_type::<PyMemoryView>(item) {
+        Ok(BUILTIN_MEMORYVIEW)
+    } else if item.is(datetime(py)?) {
+        Ok(BUILTIN_DATETIME)
+    } else if item.is(date(py)?) {
+        Ok(BUILTIN_DATE)
+    } else if item.is(time(py)?) {
+        Ok(BUILTIN_TIME)
+    } else if item.is(timedelta(py)?) {
+        Ok(BUILTIN_TIMEDELTA)
+    } else if item.is(uuid(py)?) {
+        Ok(BUILTIN_UUID)
+    } else if item.is(decimal_type(py)?) {
+        Ok(BUILTIN_DECIMAL)
+    } else if !item.is_instance_of::<PyType>() {
+        Err(PyTypeError::new_err(INVALID_BUILTIN_TYPES))
+    } else {
+        Err(PyTypeError::new_err(format!(
+            "Cannot treat {} as a builtin type",
+            item.repr()?
+        )))
+    }
 }
 
 pub(crate) struct ObjectConverter<'p, 'py> {

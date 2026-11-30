@@ -62,6 +62,12 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         Ok(value)
     }
 
+    pub(crate) fn decode_item(&mut self, id: NodeId) -> Decoded<'py> {
+        let value = self.decode_node(id)?;
+        self.expect_only_trailing_whitespace()?;
+        Ok(value)
+    }
+
     #[cold]
     fn expect_only_trailing_whitespace(&mut self) -> Outcome<()> {
         self.wire.skip_trailing_whitespace();
@@ -72,7 +78,6 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         }
     }
 
-    #[inline(always)]
     pub(crate) fn decode_node(&mut self, id: NodeId) -> Decoded<'py> {
         let plan = self.plan;
         let node = plan.node(id);

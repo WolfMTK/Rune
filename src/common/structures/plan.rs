@@ -67,6 +67,10 @@ impl Plan {
         &self.nodes[id]
     }
 
+    pub(crate) fn decode_hint(&self, id: NodeId) -> FieldDecode {
+        FieldDecode::of(&self.nodes, id)
+    }
+
     pub(crate) fn constraint_set(&self, id: ConstraintSetId) -> &ConstraintSet {
         &self.constraint_sets[id]
     }
@@ -158,27 +162,7 @@ pub(crate) struct ScalarIndex<T> {
 impl<T> ScalarIndex<T> {
     pub(crate) fn get(&self, scalar: &Scalar<'_>) -> Option<&T> {
         match scalar {
-            Scalar::Str(text) => match &self.by_str {
-                StrScalarIndex::Map(map) if map.len() <= 8 => map
-                    .iter()
-                    .find(|(key, _)| key.as_ref() == text.as_ref())
-                    .map(|(_, value)| value),
-                StrScalarIndex::Map(map) => map.get(text.as_ref()),
-                StrScalarIndex::Table { entries, mask } => {
-                    let text = text.as_ref();
-                    let hash = string_hash(text);
-                    let mut slot = hash as usize & mask;
-                    loop {
-                        match &entries[slot] {
-                            Some(entry) if entry.hash == hash && entry.key.as_ref() == text => {
-                                return Some(&entry.value);
-                            }
-                            Some(_) => slot = (slot + 1) & mask,
-                            None => return None,
-                        }
-                    }
-                }
-            },
+            Scalar::Str(text) => self.get_str(text),
             Scalar::Int(number) => match &self.by_int {
                 IntScalarIndex::Map(map) => map.get(number),
                 IntScalarIndex::Dense { offset, values } => {
@@ -193,6 +177,29 @@ impl<T> ScalarIndex<T> {
                 }
             },
             _ => None,
+        }
+    }
+
+    pub(crate) fn get_str(&self, text: &str) -> Option<&T> {
+        match &self.by_str {
+            StrScalarIndex::Map(map) if map.len() <= 8 => map
+                .iter()
+                .find(|(key, _)| short_str_eq(key, text))
+                .map(|(_, value)| value),
+            StrScalarIndex::Map(map) => map.get(text),
+            StrScalarIndex::Table { entries, mask } => {
+                let hash = string_hash(text);
+                let mut slot = hash as usize & mask;
+                loop {
+                    match &entries[slot] {
+                        Some(entry) if entry.hash == hash && short_str_eq(&entry.key, text) => {
+                            return Some(&entry.value);
+                        }
+                        Some(_) => slot = (slot + 1) & mask,
+                        None => return None,
+                    }
+                }
+            }
         }
     }
 
@@ -286,6 +293,34 @@ impl<T> StrScalarIndex<T> {
     }
 }
 
+#[inline(always)]
+pub(crate) fn short_str_eq(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    let len = left.len();
+    if len != right.len() {
+        return false;
+    }
+    match len {
+        0 => true,
+        1..=3 => left.iter().zip(right).all(|(a, b)| a == b),
+        4..=7 => {
+            let left_first = u32::from_le_bytes(*left.first_chunk::<4>().unwrap());
+            let right_first = u32::from_le_bytes(*right.first_chunk::<4>().unwrap());
+            let left_last = u32::from_le_bytes(*left.last_chunk::<4>().unwrap());
+            let right_last = u32::from_le_bytes(*right.last_chunk::<4>().unwrap());
+            left_first == right_first && left_last == right_last
+        }
+        8..=16 => {
+            let left_first = u64::from_le_bytes(*left.first_chunk::<8>().unwrap());
+            let right_first = u64::from_le_bytes(*right.first_chunk::<8>().unwrap());
+            let left_last = u64::from_le_bytes(*left.last_chunk::<8>().unwrap());
+            let right_last = u64::from_le_bytes(*right.last_chunk::<8>().unwrap());
+            left_first == right_first && left_last == right_last
+        }
+        _ => left == right,
+    }
+}
+
 fn string_hash(text: &str) -> u64 {
     let mut hasher = rustc_hash::FxHasher::default();
     hasher.write(text.as_bytes());
@@ -319,6 +354,12 @@ impl LiteralPlan {
             other => self.values.get(other),
         };
         found.map(|value| value.bind(py).clone())
+    }
+
+    pub(crate) fn find_str<'py>(&self, py: Python<'py>, text: &str) -> Option<Bound<'py, PyAny>> {
+        self.values
+            .get_str(text)
+            .map(|value| value.bind(py).clone())
     }
 
     pub(crate) fn accepted_kinds(&self) -> u16 {
@@ -440,12 +481,54 @@ impl ArrayPlan {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum FieldDecode {
+    Other,
+    Str,
+    OptionalStr,
+    Int,
+    LiteralStr,
+    TaggedUnion,
+}
+
+impl FieldDecode {
+    pub(crate) fn of(nodes: &[Node], id: NodeId) -> Self {
+        match &nodes[id].shape {
+            Shape::Primitive(Primitive::Str) => Self::Str,
+            Shape::Primitive(Primitive::Int) => Self::Int,
+            Shape::Literal(literal) if literal.accepted_kinds() & kind::STR != 0 => {
+                Self::LiteralStr
+            }
+            Shape::Union(union) if union.tagged.len() > 1 && union.plain.is_empty() => {
+                Self::TaggedUnion
+            }
+            Shape::Union(union) if union.accepts_none => match union.only_member() {
+                Some(member)
+                    if matches!(&nodes[member].shape, Shape::Primitive(Primitive::Str)) =>
+                {
+                    Self::OptionalStr
+                }
+                _ => Self::Other,
+            },
+            _ => Self::Other,
+        }
+    }
+}
+
 pub(crate) struct FieldPlan {
     pub(crate) name: Box<str>,
     pub(crate) key: Py<PyString>,
     pub(crate) node: NodeId,
+    pub(crate) hint: FieldDecode,
     pub(crate) is_required: bool,
     pub(crate) default: Option<Py<PyAny>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum GcMode {
+    AlwaysUntracked,
+    AlwaysTracked,
+    Scan,
 }
 
 pub(crate) struct StructPlan {
@@ -459,15 +542,27 @@ pub(crate) struct StructPlan {
     pub(crate) array_like: bool,
     pub(crate) forbid_unknown_fields: bool,
     pub(crate) constructor: Constructor,
+    pub(crate) gc_mode: GcMode,
     pub(crate) tag_index: Option<TagIndex>,
 }
 
 impl StructPlan {
     pub(crate) fn slot_of(&self, key: &str, expected_slot: usize) -> Option<usize> {
         match self.fields.get(expected_slot) {
-            Some(field) if &*field.name == key => Some(expected_slot),
+            Some(field) if short_str_eq(&field.name, key) => Some(expected_slot),
             _ => self.slot_by_name.get(key).copied(),
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn slot_of_ordered(&self, key: &str, next_slot: usize) -> Option<usize> {
+        self.fields
+            .iter()
+            .enumerate()
+            .skip(next_slot)
+            .find(|(_, field)| &*field.name == key)
+            .map(|(slot, _)| slot)
+            .or_else(|| self.slot_by_name.get(key).copied())
     }
 
     pub(crate) fn check_unknown_key(&self, key: &str) -> Outcome<()> {
@@ -505,10 +600,13 @@ impl StructPlan {
             unreachable!("direct decoding requires a direct constructor")
         };
         let info = info.get();
-        let mut should_untrack = true;
+        let mut should_untrack = !matches!(self.gc_mode, GcMode::AlwaysTracked);
         for (index, field) in self.fields.iter().enumerate() {
             if let Some(value) = r#struct::borrow_slot(&instance, info.offsets[index]) {
-                if should_untrack && r#struct::may_be_tracked(value.as_ptr()) {
+                if matches!(self.gc_mode, GcMode::Scan)
+                    && should_untrack
+                    && r#struct::may_be_tracked(value.as_ptr())
+                {
                     should_untrack = false;
                 }
                 continue;
@@ -519,7 +617,10 @@ impl StructPlan {
             let value = info.produce_default(py, index)?.ok_or_else(|| {
                 PyTypeError::new_err(format!("Missing required field `{}`", field.name))
             })?;
-            if should_untrack && r#struct::may_be_tracked(value.as_ptr()) {
+            if matches!(self.gc_mode, GcMode::Scan)
+                && should_untrack
+                && r#struct::may_be_tracked(value.as_ptr())
+            {
                 should_untrack = false;
             }
             r#struct::write_slot(&instance, info.offsets[index], value);
@@ -555,7 +656,7 @@ impl StructPlan {
             return self.instantiate_by_call(py, values);
         };
         let info = info.get();
-        let instance = r#struct::allocate(class.bind(py).cast::<PyType>().map_err(PyErr::from)?)?;
+        let instance = r#struct::allocate(class.bind(py))?;
         for (index, (field, value)) in self.fields.iter().zip(values).enumerate() {
             let value = match value {
                 Some(value) => value,

@@ -16,7 +16,6 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
     pub(crate) fn decode_union(&mut self, union: &UnionPlan) -> Decoded<'py> {
         let py = self.py;
         let found = self.wire.peek_kind()?;
-        let start = self.wire.checkpoint();
         if union.accepts_none && found == kind::NULL {
             self.wire.read_scalar()?;
             return Ok(py.None().into_bound(py));
@@ -50,6 +49,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
             }
             None => None,
         };
+        let start = self.wire.checkpoint();
         self.decode_union_remainder(union, found, start, tagged_group)
     }
 

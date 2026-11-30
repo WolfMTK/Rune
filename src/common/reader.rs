@@ -59,12 +59,16 @@ impl Text<'_> {
         match self {
             Self::BorrowedAscii(_) | Self::OwnedAscii(_) => true,
             Self::Borrowed(text) => text.is_ascii(),
-            Self::Owned(text) => text.0.is_ascii(),
+            Self::Owned(text) => text
+                .0
+                .as_ref()
+                .expect("pooled string is present")
+                .is_ascii(),
         }
     }
 }
-
-pub(crate) struct PooledString(pub(crate) String);
+#[allow(clippy::box_collection)]
+pub(crate) struct PooledString(pub(crate) Option<Box<String>>);
 
 pub(crate) fn owned_string(capacity: usize) -> String {
     let mut value = STRING_POOL
@@ -80,14 +84,17 @@ pub(crate) fn owned_string(capacity: usize) -> String {
 impl Drop for PooledString {
     #[inline(always)]
     fn drop(&mut self) {
-        let value = &mut self.0;
+        let Some(mut value) = self.0.take().map(|value| *value) else {
+            return;
+        };
         if value.capacity() > MAX_POOLED_STRING_CAPACITY {
             return;
         }
         STRING_POOL.with(|pool| {
             let mut pool = pool.borrow_mut();
             if pool.len() < MAX_POOLED_STRINGS {
-                pool.push(std::mem::take(value));
+                value.clear();
+                pool.push(value);
             }
         });
     }
@@ -100,7 +107,9 @@ impl Deref for Text<'_> {
     fn deref(&self) -> &str {
         match self {
             Self::Borrowed(text) | Self::BorrowedAscii(text) => text,
-            Self::Owned(text) | Self::OwnedAscii(text) => &text.0,
+            Self::Owned(text) | Self::OwnedAscii(text) => {
+                text.0.as_deref().expect("pooled string is present")
+            }
         }
     }
 }

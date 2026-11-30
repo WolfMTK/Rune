@@ -1,5 +1,5 @@
 use pyo3::{
-    Bound, PyAny, PyErr, PyResult, Python,
+    Bound, PyAny, PyResult, Python,
     exceptions::PyKeyError,
     intern,
     prelude::PyDictMethods,
@@ -11,7 +11,7 @@ use crate::common::{
     failure::LengthRule,
     naming::type_name_of,
     py_typing::type_origin,
-    reader::{Reader, Text, kind},
+    reader::{Key, Reader, Text, kind},
     r#struct,
     structures::{
         converter::{
@@ -19,9 +19,10 @@ use crate::common::{
             tagged::TagGroup,
         },
         cursor::Checkpoint,
-        enums::{Constructor, PathSegment, Shape},
-        errors::Fail,
-        plan::StructPlan,
+        enums::{Constructor, PathSegment, Scalar, Shape},
+        errors::{Fail, non_text_key},
+        plan::{FieldDecode, FieldPlan, StructPlan},
+        values::string_from_read_text,
     },
     types::{Decoded, FieldValues, Length, NodeId, Outcome},
 };
@@ -95,6 +96,63 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
         plan.instantiate(self.py, values)
     }
 
+    #[inline(always)]
+    fn decode_field(&mut self, field: &FieldPlan) -> Decoded<'py> {
+        self.decode_node_hint(field.node, field.hint)
+    }
+
+    #[inline(always)]
+    pub(crate) fn decode_node_hint(&mut self, id: NodeId, hint: FieldDecode) -> Decoded<'py> {
+        match hint {
+            FieldDecode::Str | FieldDecode::OptionalStr if self.wire.peek_kind()? == kind::STR => {
+                let text = self.wire.read_string()?;
+                Ok(string_from_read_text(self.py, &text)?.into_any())
+            }
+            FieldDecode::Int if !self.plan.lax => {
+                if let Some(scalar) = self.wire.read_integer()? {
+                    return match scalar {
+                        Scalar::Float(_) => Err(Fail::mismatch("int", "float")),
+                        _ => Ok(scalar.to_py_checked(self.py)?),
+                    };
+                }
+                self.decode_node(id)
+            }
+            FieldDecode::LiteralStr if self.wire.peek_kind()? == kind::STR => {
+                let start = self.wire.checkpoint();
+                let text = self.wire.read_string()?;
+                if let Shape::Literal(literal) = &self.plan.node(id).shape
+                    && let Some(value) = literal.find_str(self.py, &text)
+                {
+                    return Ok(value);
+                }
+                self.wire.restore(start);
+                self.decode_node(id)
+            }
+            FieldDecode::TaggedUnion => self.decode_tagged_union(id),
+            _ => self.decode_node(id),
+        }
+    }
+
+    #[inline(never)]
+    fn decode_tagged_union(&mut self, id: NodeId) -> Decoded<'py> {
+        let found = self.wire.peek_kind()?;
+        let Shape::Union(union) = &self.plan.node(id).shape else {
+            unreachable!("tagged union hint requires a union")
+        };
+        if union.tagged_kinds & found != 0 {
+            let group = TagGroup {
+                members: &union.tagged,
+                lookup: union.tag_lookup.as_ref().map(|lookup| lookup.bind(self.py)),
+                tag_index: union.tag_index.as_ref(),
+                optional_tag: false,
+            };
+            if let Some(value) = self.decode_tagged(&group, found)? {
+                return Ok(value);
+            }
+        }
+        self.decode_node(id)
+    }
+
     pub(crate) fn fill_direct(
         &mut self,
         len: Option<usize>,
@@ -105,21 +163,29 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
             unreachable!("direct decoding requires a direct constructor")
         };
         let info = info.get();
-        let instance =
-            r#struct::allocate(class.bind(self.py).cast::<PyType>().map_err(PyErr::from)?)?;
-        self.each_entry(len, first_index, |this, key, index| {
-            match plan.slot_of(&key, index - first_index) {
+        let instance = r#struct::allocate(class.bind(self.py))?;
+        let mut index = first_index;
+        let mut next_slot = 0;
+        while let Some(key) = self.wire.next_key(len, index)? {
+            let key = match key {
+                Key::Text(key) => key,
+                Key::Value(found) => {
+                    return Err(non_text_key(found));
+                }
+            };
+            match plan.slot_of_ordered(&key, next_slot) {
                 Some(slot) => {
-                    let value = this.decode_node(plan.fields[slot].node)?;
+                    next_slot = slot + 1;
+                    let value = self.decode_field(&plan.fields[slot])?;
                     r#struct::write_slot(&instance, info.offsets[slot], value);
                 }
                 None => {
                     plan.check_unknown_key(&key)?;
-                    this.skip()?;
+                    self.skip()?;
                 }
             }
-            Ok(())
-        })?;
+            index += 1;
+        }
         self.wire.leave();
         Ok(instance)
     }
@@ -216,7 +282,7 @@ fn read_field<'py>(
 
 fn record_class<'py>(py: Python<'py>, plan: &StructPlan) -> PyResult<Bound<'py, PyAny>> {
     if let Constructor::Direct { class, .. } = &plan.constructor {
-        return Ok(class.bind(py).clone());
+        return Ok(class.bind(py).clone().into_any());
     }
     let target = plan.target.bind(py);
     Ok(type_origin(target)?.unwrap_or_else(|| target.clone()))

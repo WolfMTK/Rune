@@ -68,6 +68,9 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         } else {
             Length::exactly(array.items.len())
         };
+        let item_hint = array
+            .is_variadic
+            .then(|| self.plan.decode_hint(array.items[0]));
         let start = self.items.len();
         if !array.is_variadic {
             self.items.reserve(array.items.len());
@@ -80,7 +83,10 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         let outer = std::mem::replace(&mut self.in_key, items_in_key);
         let decoded = self.decode_sequence(&length, calls_user_code, |this, index| {
             let item_node = array.items[if array.is_variadic { 0 } else { index }];
-            let item = this.decode_node(item_node)?;
+            let item = match item_hint {
+                Some(hint) => this.decode_node_hint(item_node, hint)?,
+                None => this.decode_node(item_node)?,
+            };
             this.items.push(item);
             Ok(())
         });
@@ -105,6 +111,9 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
             Length::exactly(array.items.len())
         };
         let outer = std::mem::replace(&mut self.in_key, false);
+        let item_hint = array
+            .is_variadic
+            .then(|| self.plan.decode_hint(array.items[0]));
         let decoded = (|| {
             let opened = self.open_array()?;
             let list = ListBuilder::new(self.py, opened.len.unwrap_or(0))?;
@@ -116,7 +125,10 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
                 0,
                 |this, index| {
                     let item_node = array.items[if array.is_variadic { 0 } else { index }];
-                    list.push(this.decode_node(item_node)?)?;
+                    list.push(match item_hint {
+                        Some(hint) => this.decode_node_hint(item_node, hint)?,
+                        None => this.decode_node(item_node)?,
+                    })?;
                     Ok(())
                 },
             )?;

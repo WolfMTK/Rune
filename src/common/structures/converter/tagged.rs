@@ -11,9 +11,10 @@ use crate::common::{
     reader::{Key, Reader, kind},
     structures::{
         converter::{convert::ObjectConverter, decode::Converter},
+        cursor::Checkpoint,
         enums::{Constructor, PathSegment, Scalar},
         errors::Fail,
-        plan::{StructPlan, UnionPlan},
+        plan::{StructPlan, UnionPlan, short_str_eq},
     },
     types::{Decoded, FieldValues, Length, NodeId, Outcome, TagIndex},
 };
@@ -78,7 +79,7 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
     fn decode_tagged_map(&mut self, group: &TagGroup<'_, 'py>) -> Decoded<'py> {
         let start = self.wire.checkpoint();
         if group.tag_index.is_some() {
-            match self.decode_ordered_tagged(group) {
+            match self.decode_ordered_tagged(group, start) {
                 Ok(Some(value)) => return value,
                 Err(fail) if fail.is_syntax() => return Err(fail),
                 Ok(None) | Err(_) => self.wire.restore(start),
@@ -104,14 +105,14 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
     fn decode_ordered_tagged(
         &mut self,
         group: &TagGroup<'_, 'py>,
+        start: Checkpoint,
     ) -> Outcome<Option<Decoded<'py>>> {
-        let start = self.wire.checkpoint();
         let len = self.wire.enter_map()?;
         let tag_field = &self.plan.struct_plan(group.members[0]).tag_field;
         let mut index = 0;
         while let Some(key) = self.wire.next_key(len, index)? {
             match key {
-                Key::Text(key) if key == tag_field.as_str() => {
+                Key::Text(key) if short_str_eq(&key, tag_field.as_str()) => {
                     let id = self.resolve_tag(group, || PathSegment::Key(tag_field.clone()))?;
                     if self.fields_call_user_code(id) {
                         return Ok(None);
@@ -154,13 +155,18 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
             return Err(Fail::mismatch(expected, kind::name(found)).at(segment()));
         }
         let scalar = if first.has_str_tag {
-            Scalar::Str(self.wire.read_string()?)
+            let text = self.wire.read_string()?;
+            if let Some(&id) = group.tag_index.and_then(|tags| tags.get_str(&text)) {
+                return Ok(id);
+            }
+            Scalar::Str(text)
         } else {
-            self.wire.read_scalar()?
+            let scalar = self.wire.read_scalar()?;
+            if let Some(&id) = group.tag_index.and_then(|tags| tags.get(&scalar)) {
+                return Ok(id);
+            }
+            scalar
         };
-        if let Some(&id) = group.tag_index.and_then(|tags| tags.get(&scalar)) {
-            return Ok(id);
-        }
         let tag = scalar.to_py_checked(py)?;
         let member = match (group.lookup, &first.tag) {
             (Some(lookup), _) => lookup.get_item(&tag)?.and_then(|class| {

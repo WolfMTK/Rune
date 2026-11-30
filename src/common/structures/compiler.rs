@@ -23,13 +23,13 @@ use crate::{
         raw::raw_type,
         structures::{
             enums::{
-                AbstractContainer, BytesType, Constraint, ConstraintSubject, Constructor,
-                Insertion, Primitive, Shape,
+                AbstractContainer, ArrayOutput, BytesType, Constraint, ConstraintSubject,
+                Constructor, Insertion, Primitive, Shape,
             },
             layout::{StructLayout, TupleLayout},
             plan::{
-                ArrayPlan, ConstraintSet, EnumPlan, FieldPlan, LiteralPlan, Node, StructPlan,
-                TuplePlan, UnionMember, UnionPlan,
+                ArrayPlan, ConstraintSet, EnumPlan, FieldDecode, FieldPlan, GcMode, LiteralPlan,
+                Node, StructPlan, TuplePlan, UnionMember, UnionPlan,
             },
         },
         types::{NodeId, RuneMap, TagIndex},
@@ -387,6 +387,43 @@ impl<'py> Compiler<'py> {
         }))
     }
 
+    fn gc_mode(&self, fields: &[FieldPlan]) -> GcMode {
+        if fields
+            .iter()
+            .any(|field| field.is_required && self.always_tracked(field.node))
+        {
+            GcMode::AlwaysTracked
+        } else if fields.iter().all(|field| self.always_untracked(field.node)) {
+            GcMode::AlwaysUntracked
+        } else {
+            GcMode::Scan
+        }
+    }
+
+    fn always_tracked(&self, id: NodeId) -> bool {
+        match &self.nodes[id].shape {
+            Shape::Array(array) => matches!(array.output, ArrayOutput::List),
+            Shape::Dict { .. } => true,
+            Shape::Constrained { inner, .. } => self.always_tracked(*inner),
+            _ => false,
+        }
+    }
+
+    fn always_untracked(&self, id: NodeId) -> bool {
+        match &self.nodes[id].shape {
+            Shape::Primitive(_) | Shape::Literal(_) => true,
+            Shape::Union(union) => {
+                union.tagged.is_empty()
+                    && union
+                        .plain
+                        .iter()
+                        .all(|member| self.always_untracked(member.node))
+            }
+            Shape::Constrained { inner, .. } => self.always_untracked(*inner),
+            _ => false,
+        }
+    }
+
     fn structure(&mut self, member: &TaggedMember<'py>) -> PyResult<StructPlan> {
         let ty = &member.ty;
         let layout = StructLayout::load(ty, &member.class)?;
@@ -401,8 +438,11 @@ impl<'py> Compiler<'py> {
             .into_iter()
             .zip(&info.get().field_defaults)
             .map(|(field, default)| {
+                let node = self.compile(field.ty.bind(self.py))?;
+                let hint = FieldDecode::of(&self.nodes, node);
                 Ok(FieldPlan {
-                    node: self.compile(field.ty.bind(self.py))?,
+                    node,
+                    hint,
                     is_required: default.is_none(),
                     default: None,
                     name: field.name,
@@ -421,22 +461,17 @@ impl<'py> Compiler<'py> {
                 type_name(ty)?
             )));
         }
-
         let min_array_length = fields
             .iter()
             .rposition(|field| field.is_required)
             .map_or(0, |last_required| last_required + 1);
-
-        // Можно переместить settings, поскольку layout больше не нужен.
         let settings = layout.settings;
-
         let has_str_tag = settings
             .tag
             .as_ref()
             .is_some_and(|tag| tag.bind(self.py).is_instance_of::<PyString>());
-
         let constructor = Constructor::detect(ty, &member.class)?;
-
+        let gc_mode = self.gc_mode(&fields);
         Ok(StructPlan {
             target: ty.clone().unbind(),
             slot_by_name,
@@ -448,6 +483,7 @@ impl<'py> Compiler<'py> {
             array_like: settings.array_like,
             forbid_unknown_fields: settings.forbid_unknown_fields,
             constructor,
+            gc_mode,
             tag_index,
         })
     }
@@ -464,8 +500,11 @@ impl<'py> Compiler<'py> {
                 let (field_ty, is_required, default): (Bound<'py, PyAny>, bool, Bound<'py, PyAny>) =
                     entry.extract()?;
                 let key = key.cast_into::<PyString>()?;
+                let node = self.compile(&field_ty)?;
+                let hint = FieldDecode::of(&self.nodes, node);
                 Ok(FieldPlan {
-                    node: self.compile(&field_ty)?,
+                    node,
+                    hint,
                     name: key.to_str()?.into(),
                     key: key.unbind(),
                     is_required,
@@ -487,6 +526,7 @@ impl<'py> Compiler<'py> {
                     .map(Bound::unbind),
             }
         };
+        let gc_mode = self.gc_mode(&fields);
         Ok(StructPlan {
             target: ty.clone().unbind(),
             slot_by_name,
@@ -498,6 +538,7 @@ impl<'py> Compiler<'py> {
             array_like: false,
             forbid_unknown_fields: false,
             constructor,
+            gc_mode,
             tag_index: None,
         })
     }

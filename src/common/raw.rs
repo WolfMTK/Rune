@@ -192,6 +192,9 @@ pub(crate) fn buffer_bytes<'py>(
     if let Ok(bytes) = data.cast::<PyBytes>() {
         return Ok(bytes.clone());
     }
+    if let Ok(raw) = data.cast_exact::<Raw>() {
+        return raw.get().__bytes__(py);
+    }
     if data.is_instance_of::<PyByteArray>() || data.is_instance_of::<PyMemoryView>() {
         return py
             .get_type::<PyBytes>()

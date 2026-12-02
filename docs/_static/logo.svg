@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <style>
+    .rune-main { fill: #3B82F6; }
+    .rune-cyan { fill: #1CCFE3; }
+    .rune-blue { fill: #2589EB; }
+    .rune-violet { fill: #812EE8; }
+  </style>
+  <path class="rune-main" fill-rule="evenodd" d="
+    M322 80
+    L756 316
+    Q768 322 768 336
+    L768 380
+    Q768 390 758 396
+    L620 474
+    L682 510
+    L586 565
+    L833 815
+    Q838 821 838 830
+    L838 849
+    L790 849
+    Q776 849 766 839
+    L486 614
+    L424 648
+    L424 824
+    L322 920
+    Z
+    M424 240
+    L648 364
+    L542 424
+    L424 354
+    Z
+  "/>
+  <rect class="rune-cyan" x="104" y="360" width="68" height="68" rx="12"/>
+  <path class="rune-cyan" d="
+    M186 382
+    L418 380
+    L624 510
+    L582 533
+    L408 430
+    L207 430
+    L186 412
+    Z
+  "/>
+  <rect class="rune-blue" x="104" y="449" width="68" height="68" rx="12"/>
+  <path class="rune-blue" d="
+    M186 465
+    L425 465
+    L503 515
+    L207 516
+    L186 498
+    Z
+  "/>
+  <rect class="rune-violet" x="104" y="539" width="68" height="68" rx="12"/>
+  <path class="rune-violet" d="
+    M186 550
+    L390 550
+    L419 578
+    L540 507
+    L582 532
+    L474 597
+    L206 597
+    L186 579
+    Z
+  "/>
+  <rect class="rune-cyan" x="707" y="473" width="58" height="61" rx="12"/>
+  <rect class="rune-blue" x="785" y="473" width="58" height="61" rx="12"/>
+  <rect class="rune-violet" x="863" y="473" width="58" height="61" rx="12"/>
+</svg>

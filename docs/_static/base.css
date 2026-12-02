@@ -1,0 +1,117 @@
+img.sidebar-logo {
+    display: block;
+    width: 80px;
+    height: auto;
+    margin-right: 5px;
+}
+
+.sidebar-brand {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+}
+
+.mobile-header {
+    position: sticky;
+    top: 0;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+
+.mobile-header .header-left,
+.mobile-header .header-right {
+    display: flex;
+    align-items: center;
+    height: var(--header-height);
+    padding: 0 var(--header-padding);
+}
+
+.nav-overlay-icon {
+    display: flex;
+}
+
+.page {
+    flex-direction: column;
+}
+
+.sidebar-drawer {
+    position: fixed;
+    top: 0;
+    inset-inline-start: -15em;
+    width: 15em;
+    height: 100vh;
+}
+
+.main .content {
+    margin-inline: auto;
+}
+
+.theme-toggle-header {
+    display: flex;
+}
+
+.theme-toggle-content {
+    display: none;
+}
+
+.mobile-header .header-center {
+    display: none;
+}
+
+.bottom-of-page {
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+}
+
+.bottom-of-page .left-details,
+.bottom-of-page .right-details {
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+}
+
+.muted-link {
+    display: none;
+}
+
+a.reference.internal.image-reference {
+    pointer-events: none;
+    cursor: default;
+}
+
+h1 {
+    text-align: center;
+}
+
+.highlight .gr,
+.highlight .gt {
+    color: #ff0707;
+}
+
+.github-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2.5rem;
+    height: 2.5rem;
+    font-size: 1.25rem;
+    color: var(--color-foreground-primary);
+}
+
+.github-button:hover {
+    color: var(--color-foreground-primary);
+    background: transparent;
+    text-decoration: none;
+}
+
+.github-button,
+.github-button:hover,
+.github-button:focus,
+.github-button:active {
+    color: var(--color-foreground-primary) !important;
+    background: transparent !important;
+    text-decoration: none !important;
+}

@@ -48,6 +48,12 @@ def test_raw_from_view():
     assert r
 
 
+@pytest.mark.parametrize("proto", [rune.json, rune.msgpack])
+def test_raw_decode_input(proto):
+    payload = proto.encode({"x": 1})
+    assert proto.decode(rune.Raw(payload)) == {"x": 1}
+
+
 def test_raw_copy():
     r = rune.Raw(b"test")
     c1 = sys.getrefcount(r)

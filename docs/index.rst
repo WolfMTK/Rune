@@ -5,7 +5,7 @@ About the Project
 -----------------
 
 Rune is an experimental project that implements the full functionality of
-the `msgspec <https://github.com/msgspec/msgspec>`_ library and is written
+the `rune <https://github.com/WolfMTK/Rune>`__ library and is written
 in Rust.
 
 .. warning::
@@ -32,7 +32,7 @@ not available on PyPI.
 
       uv sync
 
-Usage Example (Taken from msgspec)
+Usage Example (Taken from rune)
 ----------------------------------
 
 **Define** your message schemas using standard Python type annotations.
@@ -73,3 +73,48 @@ Usage Example (Taken from msgspec)
      File "<stdin>", line 1, in <module>
    rune.exceptions.ValidationError: Expected `str`, got `int` - at `$.groups[0]`
 
+.. toctree::
+    :hidden:
+    :maxdepth: 2
+    :caption: Overview
+
+    why.rst
+    install.rst
+
+.. toctree::
+    :hidden:
+    :maxdepth: 2
+    :caption: User Guide
+
+    usage.rst
+    supported-types.rst
+    structs.rst
+    constraints.rst
+    converters.rst
+    jsonschema.rst
+    schema-evolution.rst
+
+.. toctree::
+    :hidden:
+    :maxdepth: 2
+    :caption: Advanced
+
+    extending.rst
+    inspect.rst
+    perf-tips.rst
+
+.. toctree::
+    :hidden:
+    :maxdepth: 2
+    :caption: Porting
+
+    porting/index.rst
+
+.. toctree::
+    :hidden:
+    :maxdepth: 2
+    :caption: Reference
+
+    api.rst
+    examples/index.rst
+    changelog.md

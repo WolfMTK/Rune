@@ -47,6 +47,7 @@ docs = [
     "sphinx-design==0.8.0",
     "myst-parser==5.2.0",
     "sphinx-autobuild==2025.8.25",
+    "ipython==9.19.1",
 ]
 test = [
     "attrs>=26.1.0",

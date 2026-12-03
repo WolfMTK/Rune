@@ -109,3 +109,122 @@ class TestValidatePython:
         adapter = TypeAdapter(list[int])
         with pytest.raises(rune.ValidationError, match="Expected `array`"):
             adapter.validate_python({"not": "a list"})
+
+
+class TestValidateJson:
+    @pytest.mark.parametrize(
+        "data",
+        [
+            '{"name":"alice","age":30}',
+            b'{"name":"alice","age":30}',
+            bytearray(b'{"name":"alice","age":30}'),
+        ],
+    )
+    def test_accepts_str_bytes_and_bytearray(self, data: str | bytes | bytearray) -> None:
+        class User(rune.Struct):
+            name: str
+            age: int
+
+        adapter = TypeAdapter(User)
+        user = adapter.validate_json(data)
+
+        assert isinstance(user, User)
+        assert user.name == "alice"
+        assert user.age == 30
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            "[1,2,3]",
+            b"[1,2,3]",
+            bytearray(b"[1,2,3]"),
+        ],
+    )
+    def test_container(self, data: str | bytes | bytearray) -> None:
+        adapter = TypeAdapter(list[int])
+        assert adapter.validate_json(data) == [1, 2, 3]
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            "123",
+            b"123",
+            bytearray(b"123"),
+        ],
+    )
+    def test_lax_mode(self, data: str | bytes | bytearray) -> None:
+        adapter = TypeAdapter(int)
+        assert adapter.validate_json(data, strict=False) == 123
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            '"123"',
+            b'"123"',
+            bytearray(b'"123"'),
+        ],
+    )
+    def test_strict_mode_rejects_string_int(self, data: str | bytes | bytearray) -> None:
+        adapter = TypeAdapter(int)
+        with pytest.raises(rune.ValidationError):
+            adapter.validate_json(data)
+
+    def test_strict_none_uses_default(self) -> None:
+        adapter = TypeAdapter(int)
+        with pytest.raises(rune.ValidationError):
+            adapter.validate_json('"123"', strict=None)
+
+    def test_optional_none(self) -> None:
+        adapter = TypeAdapter(int | None)
+        assert adapter.validate_json("null") is None
+
+    def test_nested_containers(self) -> None:
+        adapter = TypeAdapter(list[dict[str, int]])
+        assert adapter.validate_json('[{"a":1},{"b":2}]') == [
+            {"a": 1},
+            {"b": 2},
+        ]
+
+    def test_duplicate_keys_last_value_wins(self) -> None:
+        adapter = TypeAdapter(dict[str, int])
+        assert adapter.validate_json('{"x":1,"x":2}') == {"x": 2}
+
+    def test_unicode(self) -> None:
+        adapter = TypeAdapter(dict[str, str])
+        assert adapter.validate_json('{"text":"hello"}') == {"text": "hello"}
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            "{",
+            b'{"x":',
+            bytearray(b"[1, 2"),
+            "not json",
+            b"[1, 2,]",
+        ],
+    )
+    def test_malformed_json(self, data: str | bytes | bytearray) -> None:
+        adapter = TypeAdapter(object)
+        with pytest.raises(rune.DecodeError):
+            adapter.validate_json(data)
+
+    def test_invalid_json_type_raises_validation_error(self) -> None:
+        class User(rune.Struct):
+            name: str
+            age: int
+
+        adapter = TypeAdapter(User)
+        with pytest.raises(rune.ValidationError):
+            adapter.validate_json('{"name":"alice","age":"30"}')
+
+    @pytest.mark.parametrize("data", [123, None, [], {}])
+    def test_rejects_non_string_input(self, data: Any) -> None:
+        adapter = TypeAdapter(int)
+        with pytest.raises(TypeError):
+            adapter.validate_json(data)
+
+    def test_adapter_reuse(self) -> None:
+        adapter = TypeAdapter(list[int])
+        assert adapter.validate_json("[1,2]") == [1, 2]
+        assert adapter.validate_json(b"[3,4]") == [3, 4]
+        assert adapter.validate_json(bytearray(b"[5,6]")) == [5, 6]

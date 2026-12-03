@@ -12,7 +12,6 @@ exclude_patterns = ["README.md"]
 html_static_path = ["_static"]
 html_css_files = [
     "base.css",
-
     # url
     "https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css",
 ]

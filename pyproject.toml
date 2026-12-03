@@ -35,13 +35,13 @@ bench = [
     "pysimdjson==8.0.0",
     "requests",
     "ujson==6.1.0",
-    "msgspec==0.22.0"
+    "msgspec==0.23.0"
 ]
 lint = [
     "ruff>=0.17.1",
 ]
 docs = [
-    "sphinx==8.2.3",
+    "sphinx==9.0.4",
     "furo==2025.12.19",
     "sphinx-copybutton==0.5.2",
     "sphinx-design==0.8.0",

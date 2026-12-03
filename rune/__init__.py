@@ -2,6 +2,7 @@ from rune import rune as rune  # isort: skip
 
 from rune import json, msgpack, structs, toml, yaml
 from rune._conversion import to_builtins
+from rune.adapter import TypeAdapter
 from rune.exceptions import DecodeError, EncodeError, ValidationError
 from rune.meta import Meta
 from rune.rune import Raw, convert
@@ -22,6 +23,7 @@ __all__ = [
     "Raw",
     "Struct",
     "StructMeta",
+    "TypeAdapter",
     "UnsetType",
     "ValidationError",
     "convert",

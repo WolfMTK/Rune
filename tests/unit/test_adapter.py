@@ -193,7 +193,7 @@ class TestValidateJson:
 
     def test_unicode(self) -> None:
         adapter = TypeAdapter(dict[str, str])
-        assert adapter.validate_json('{"text":"你好，世界"}') == {"text": "你好，世界"}
+        assert adapter.validate_json('{"text":"🌍"}') == {"text": "🌍"}
 
     @pytest.mark.parametrize(
         "data",

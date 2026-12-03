@@ -3,6 +3,7 @@ from rune import rune as rune  # isort: skip
 from rune import json, msgpack, structs, toml, yaml
 from rune._conversion import to_builtins
 from rune.adapter import TypeAdapter
+from rune.config import ConfigDict
 from rune.decorators import validate_call
 from rune.exceptions import DecodeError, EncodeError, ValidationError
 from rune.meta import Meta
@@ -18,6 +19,7 @@ json.schema_components = _schema_components
 __all__ = [
     "NODEFAULT",
     "UNSET",
+    "ConfigDict",
     "DecodeError",
     "EncodeError",
     "Meta",

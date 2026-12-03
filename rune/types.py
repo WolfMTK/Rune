@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 AnyCallableT = TypeVar(
     "AnyCallableT",
@@ -8,3 +8,5 @@ AnyCallableT = TypeVar(
         Any,
     ],
 )
+
+ExtraValues = Literal["allow", "ignore", "forbid"]

@@ -1,4 +1,6 @@
-from typing import Any
+import json
+import uuid
+from typing import Annotated, Any
 
 import pytest
 
@@ -228,3 +230,207 @@ class TestValidateJson:
         assert adapter.validate_json("[1,2]") == [1, 2]
         assert adapter.validate_json(b"[3,4]") == [3, 4]
         assert adapter.validate_json(bytearray(b"[5,6]")) == [5, 6]
+
+
+class User(rune.Struct, omit_defaults=True):
+    name: str
+    age: int
+    email: str | None = None
+
+
+class TestDumpPython:
+    @pytest.mark.parametrize(
+        "instance, expected",
+        [
+            (1, 1),
+            ("hello", "hello"),
+            (True, True),
+            (None, None),
+            ([1, 2, 3], [1, 2, 3]),
+            ({"a": 1}, {"a": 1}),
+            ({1, 2}, [1, 2]),
+        ],
+    )
+    def test_builtin_values(self, instance: Any, expected: Any) -> None:
+        adapter = TypeAdapter(object)
+        assert adapter.dump_python(instance) == expected
+
+    def test_struct(self) -> None:
+        adapter = TypeAdapter(User)
+        user = User("alice", 30)
+        assert adapter.dump_python(user) == {
+            "name": "alice",
+            "age": 30,
+        }
+
+    def test_struct_from_dict_validates_before_dump(self) -> None:
+        adapter = TypeAdapter(User)
+        result = adapter.dump_python({"name": "alice", "age": 30})
+        assert result == {
+            "name": "alice",
+            "age": 30,
+        }
+
+    def test_struct_invalid_input_raises_validation_error(self) -> None:
+        adapter = TypeAdapter(User)
+        with pytest.raises(rune.ValidationError):
+            adapter.dump_python({"name": "alice", "age": "30"})
+
+    def test_nested_struct(self) -> None:
+        class Team(rune.Struct):
+            owner: User
+            members: list[User]
+
+        adapter = TypeAdapter(Team)
+        team = Team(
+            owner=User("alice", 30),
+            members=[User("bob", 25)],
+        )
+        assert adapter.dump_python(team) == {
+            "owner": {
+                "name": "alice",
+                "age": 30,
+            },
+            "members": [
+                {
+                    "name": "bob",
+                    "age": 25,
+                }
+            ],
+        }
+
+    def test_bytes_are_converted_to_base64(self) -> None:
+        adapter = TypeAdapter(bytes)
+        assert adapter.dump_python(b"\x01\x02") == "AQI="
+
+    def test_uuid_is_converted_to_string(self) -> None:
+        adapter = TypeAdapter(uuid.UUID)
+        value = uuid.uuid4()
+        assert adapter.dump_python(value) == str(value)
+
+    def test_kwargs_are_forwarded(self) -> None:
+        adapter = TypeAdapter(dict[int, str])
+        assert adapter.dump_python({2: "b", 1: "a"}, order="sorted") == {
+            1: "a",
+            2: "b",
+        }
+
+
+class TestDumpJson:
+    def test_struct(self) -> None:
+        adapter = TypeAdapter(User)
+        result = adapter.dump_json(User("alice", 30))
+        assert isinstance(result, bytes)
+        assert result == b'{"name":"alice","age":30}'
+
+    def test_struct_from_dict_validates_before_dump(self) -> None:
+        adapter = TypeAdapter(User)
+        result = adapter.dump_json({"name": "alice", "age": 30})
+        assert result == b'{"name":"alice","age":30}'
+
+    def test_struct_invalid_input_raises_validation_error(self) -> None:
+        adapter = TypeAdapter(User)
+        with pytest.raises(rune.ValidationError):
+            adapter.dump_json({"name": "alice", "age": "30"})
+
+    def test_nested_struct(self) -> None:
+        class Team(rune.Struct):
+            owner: User
+            members: list[User]
+
+        adapter = TypeAdapter(Team)
+        result = adapter.dump_json(
+            Team(
+                owner=User("alice", 30),
+                members=[User("bob", 25)],
+            )
+        )
+        assert result == (
+            b'{"owner":{"name":"alice","age":30},"members":[{"name":"bob","age":25}]}'
+        )
+
+    def test_unicode_is_not_escaped(self) -> None:
+        adapter = TypeAdapter(dict[str, str])
+        assert adapter.dump_json({"text": "Привет"}) == '{"text":"Привет"}'.encode()
+
+    def test_bytes_are_base64_encoded(self) -> None:
+        adapter = TypeAdapter(bytes)
+        assert adapter.dump_json(b"\x01\x02") == b'"AQI="'
+
+    def test_kwargs_are_forwarded(self) -> None:
+        adapter = TypeAdapter(dict[str, str])
+        assert adapter.dump_json({"b": "2", "a": "1"}, order="sorted") == (b'{"a":"1","b":"2"}')
+
+    def test_result_can_be_parsed_as_json(self) -> None:
+        adapter = TypeAdapter(User)
+        result = adapter.dump_json(User("alice", 30))
+        assert json.loads(result) == {
+            "name": "alice",
+            "age": 30,
+        }
+
+
+class TestJsonSchema:
+    def test_primitive_schema(self) -> None:
+        adapter = TypeAdapter(int)
+        assert adapter.json_schema() == {"type": "integer"}
+
+    def test_container_schema(self) -> None:
+        adapter = TypeAdapter(list[int])
+        assert adapter.json_schema() == {
+            "type": "array",
+            "items": {"type": "integer"},
+        }
+
+    def test_struct_schema(self) -> None:
+        adapter = TypeAdapter(User)
+        schema = adapter.json_schema(by_alias=False)
+
+        assert schema["type"] == "object"
+        assert schema["properties"]["name"]["type"] == "string"
+        assert schema["properties"]["age"]["type"] == "integer"
+        assert set(schema["required"]) == {"name", "age"}
+
+    def test_struct_schema_by_alias(self) -> None:
+        adapter = TypeAdapter(User)
+        schema = adapter.json_schema()
+
+        assert schema["$ref"] == "#/$defs/User"
+        assert schema["$defs"]["User"]["type"] == "object"
+
+    def test_optional_field_is_not_required(self) -> None:
+        adapter = TypeAdapter(User)
+        schema = adapter.json_schema(by_alias=False)
+
+        assert "email" not in schema["required"]
+
+    def test_constraints_are_in_schema(self) -> None:
+        adapter = TypeAdapter(Annotated[int, rune.Meta(gt=0)])
+        schema = adapter.json_schema()
+
+        assert schema["type"] == "integer"
+        assert schema["exclusiveMinimum"] == 0
+
+    def test_nested_struct_schema(self) -> None:
+        class Team(rune.Struct):
+            owner: User
+            members: list[User]
+
+        adapter = TypeAdapter(Team)
+        schema = adapter.json_schema(by_alias=False)
+        team_schema = schema
+
+        assert team_schema["type"] == "object"
+        assert "owner" in team_schema["properties"]
+        assert "members" in team_schema["properties"]
+        assert team_schema["properties"]["owner"]["type"] == "object"
+        assert team_schema["properties"]["members"]["items"]["type"] == "object"
+        assert "$defs" not in schema
+
+    def test_schema_reuse(self) -> None:
+        adapter = TypeAdapter(User)
+
+        first = adapter.json_schema()
+        second = adapter.json_schema()
+
+        assert first == second

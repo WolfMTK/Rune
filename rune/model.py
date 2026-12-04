@@ -123,7 +123,7 @@ class BaseModelMeta(type):
         config = StructConfig(
             tag=tag_value,
             tag_field=resolved_tag_field,
-            wakref=cls.__wakrefoffset__ != 0,
+            wakref=cls.__weakrefoffset__ != 0,
             dict=cls.__dictoffset__ != 0,
             cache_hash=options.cache_hash,
             **flags,

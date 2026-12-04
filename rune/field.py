@@ -1,6 +1,6 @@
 from typing import Any
 
-from rune import NODEFAULT
+from rune.struct import NODEFAULT
 
 
 class FieldInfo:

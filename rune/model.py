@@ -4,11 +4,13 @@ from copy import copy, deepcopy
 from types import MappingProxyType
 from typing import Any, Self, cast
 
-import rune
-from rune import NODEFAULT, Struct, StructMeta, TypeAdapter
+from rune import json
+from rune._conversion import to_builtins
+from rune._fields import _namespace_annotations
+from rune.adapter import TypeAdapter
 from rune.field import FieldInfo
-from rune.rune import force_setattr
-from rune.struct import _DefaultFactory, _namespace_annotations, _struct_field_types
+from rune.rune import convert, force_setattr
+from rune.struct import NODEFAULT, Struct, StructMeta, _DefaultFactory, _struct_field_types
 
 _VALIDATING: ContextVar[bool] = ContextVar("_rune_model_validating", default=False)
 
@@ -135,7 +137,7 @@ class BaseModel(Struct, metaclass=BaseModelMeta):
         try:
             return cast(
                 Self,
-                rune.convert(
+                convert(
                     obj,
                     type=cls,
                     strict=strict,
@@ -158,7 +160,7 @@ class BaseModel(Struct, metaclass=BaseModelMeta):
 
     @classmethod
     def model_json_schema(cls) -> dict[str, Any]:
-        return rune.json.schema(cls)
+        return json.schema(cls)
 
     def model_dump(
         self,
@@ -168,7 +170,7 @@ class BaseModel(Struct, metaclass=BaseModelMeta):
         if mode not in ("python", "json"):
             raise ValueError("mode must be `python` or `json`")
 
-        result = rune.to_builtins(self)
+        result = to_builtins(self)
 
         if not isinstance(result, dict):
             raise TypeError(
@@ -179,7 +181,7 @@ class BaseModel(Struct, metaclass=BaseModelMeta):
         return result
 
     def model_dump_json(self) -> str:
-        return rune.json.encode(self).decode("utf-8")
+        return json.encode(self).decode("utf-8")
 
     def model_copy(
         self,

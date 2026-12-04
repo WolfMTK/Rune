@@ -12,15 +12,30 @@ use crate::{
     common::{
         py_typing::{
             origin_or_self, resolve_generic_fields, resolve_namedtuple_fields, struct_field_types,
-            struct_meta, type_args, typing_generic_alias,
+            type_args, typing_generic_alias,
         },
         r#struct::{StructInfo, own_info},
     },
-    constants::GENERATED_NAMEDTUPLE_PREFIX,
+    constants::{GENERATED_NAMEDTUPLE_PREFIX, STRUCT_INFO_ATTRIBUTE},
 };
 
+pub(crate) fn has_own_struct_info(candidate: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let Ok(class) = candidate.cast::<PyType>() else {
+        return Ok(false);
+    };
+    Ok(own_info(class)?.is_some())
+}
 pub(crate) fn is_struct_class(candidate: &Bound<'_, PyAny>) -> PyResult<bool> {
-    candidate.is_instance(struct_meta(candidate.py())?)
+    if has_own_struct_info(candidate)? {
+        return Ok(true);
+    }
+    let Ok(class) = candidate.cast::<PyType>() else {
+        return Ok(false);
+    };
+    let py = candidate.py();
+    Ok(class
+        .getattr_opt(intern!(py, STRUCT_INFO_ATTRIBUTE))?
+        .is_some_and(|info| info.is_instance_of::<StructInfo>()))
 }
 pub(crate) fn is_named_tuple_class(candidate: &Bound<'_, PyAny>) -> PyResult<bool> {
     let py = candidate.py();

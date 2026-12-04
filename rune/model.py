@@ -1,106 +1,195 @@
 from collections.abc import Mapping
 from contextvars import ContextVar
 from copy import copy, deepcopy
+from inspect import Parameter, Signature
 from types import MappingProxyType
-from typing import Any, Self, cast
+from typing import Any, ClassVar, Self, cast
 
 from rune import json
 from rune._conversion import to_builtins
 from rune._fields import _namespace_annotations
-from rune.adapter import TypeAdapter
 from rune.field import FieldInfo
-from rune.rune import convert, force_setattr
-from rune.struct import NODEFAULT, Struct, StructMeta, _DefaultFactory, _struct_field_types
+from rune.rune import _struct_finalize, _StructMixin, convert, force_setattr
+from rune.struct import (
+    _ROOT_CONFIG,
+    NODEFAULT,
+    StructConfig,
+    _Builder,
+    _DefaultFactory,
+    _Options,
+    _resolve_tag,
+    _struct_field_types,
+    _StructMethods,
+)
 
 _VALIDATING: ContextVar[bool] = ContextVar("_rune_model_validating", default=False)
 
 
-# TODO: Move to the meta module once the circular import is removed
-class BaseModelMeta(StructMeta):
+class BaseModelMeta(type):
+    _root: ClassVar[type]
+
     def __new__(
-        cls,
+        mcls,
         name: str,
         bases: tuple[type, ...],
         namespace: dict[str, Any],
         **struct_options: Any,
     ) -> Any:
-        config = {}
+        if namespace.pop("__rune_model_root__", False):
+            cls = type.__new__(mcls, name, bases, namespace)
+            options = _Options()
+            type.__setattr__(cls, "__rune_options__", options)
+            type.__setattr__(cls, "__rune_config__", _ROOT_CONFIG)
+            type.__setattr__(cls, "__rune_positional__", 0)
+            _struct_finalize(cls, (), (), (), 0, _ROOT_CONFIG)
+            type.__setattr__(cls, "__model_fields__", MappingProxyType({}))
+            mcls._root = cls
+            return cls
 
+        for attribute in ("__init__", "__new__", "__slots__"):
+            if attribute in namespace:
+                raise TypeError(f"BaseModel types cannot define {attribute}")
+
+        if not any("__rune_struct__" in base.__dict__ for base in bases):
+            bases = (*(base for base in bases if base is not object), mcls._root)
+
+        config: dict[str, Any] = {}
         for base in reversed(bases):
             base_config = getattr(base, "model_config", None)
             if isinstance(base_config, Mapping):
                 config.update(base_config)
-
         owner_config = namespace.get("model_config", {})
-
         if not isinstance(owner_config, Mapping):
             raise TypeError("model_config must be a mapping")
-
         config.update(owner_config)
         namespace["model_config"] = config
         annotations = _namespace_annotations(namespace)
         original_order = tuple(annotations)
         required = {}
         optional = {}
-
         for field_name, annotation in annotations.items():
             if field_name not in namespace:
                 required[field_name] = annotation
             else:
                 optional[field_name] = annotation
+        namespace["__annotations__"] = {**required, **optional}
 
-        namespace["__annotations__"] = {
-            **required,
-            **optional,
+        builder = _Builder(dict(namespace))
+        for base in reversed(bases):
+            builder.collect_base(base)
+        inherited_order = tuple(builder.defaults)
+
+        builder.collect_fields(bool(struct_options.pop("kw_only", False)))
+
+        fields, defaults, positional = builder.construct_fields()
+        encode_fields = builder.construct_encode_fields(fields)
+        weakref = struct_options.pop("weakref", None)
+        dict_ = struct_options.pop("dict", None)
+        cache_hash = struct_options.pop("cache_hash", None)
+
+        allowed_options = {
+            "tag",
+            "tag_field",
+            "rename",
+            "omit_defaults",
+            "forbid_unknown_fields",
+            "frozen",
+            "eq",
+            "order",
+            "repr_omit_defaults",
+            "array_like",
+            "gc",
         }
-        _cls = super().__new__(
-            cls,
-            name,
-            bases,
-            namespace,
-            **struct_options,
+        unknown = struct_options.keys() - allowed_options
+        if unknown:
+            key = next(iter(unknown))
+            raise TypeError(f"Unexpected class keyword argument: {key!r}")
+
+        options = builder.options
+        for key in ("tag", "tag_field", "rename"):
+            if key in struct_options:
+                setattr(options, key, struct_options[key])
+        for key in (
+            "frozen",
+            "eq",
+            "order",
+            "omit_defaults",
+            "forbid_unknown_fields",
+            "repr_omit_defaults",
+            "array_like",
+            "gc",
+        ):
+            if key in struct_options and struct_options[key] is not None:
+                options.flags[key] = bool(struct_options[key])
+
+        flags = {
+            key: getattr(_ROOT_CONFIG, key) if value is None else value
+            for key, value in options.flags.items()
+        }
+        wants_hash_cache = bool(cache_hash) if cache_hash is not None else builder.has_hash_slot
+        if wants_hash_cache and not flags["frozen"]:
+            raise ValueError("Cannot set cache_hash=True without frozen=True")
+        if cache_hash is False and builder.has_hash_slot:
+            raise ValueError(
+                "Cannot set `cache_hash=False` if base class already has `cache_hash=True`"
+            )
+        options.cache_hash = wants_hash_cache
+        if not flags["gc"]:
+            if builder.has_non_slots_bases:
+                raise ValueError(
+                    "Cannot set gc=False when inheriting from non-struct types with a __dict__"
+                )
+            if dict_ or builder.has_dict:
+                raise ValueError("Cannot set gc=False and dict=True")
+            if weakref or builder.has_weakref:
+                raise ValueError(
+                    "Cannot set gc=False and weakref=True at the same time, due to possible "
+                    "memory corruption"
+                )
+        builder.construct_slots(weakref, dict_, wants_hash_cache)
+        cls = type.__new__(mcls, name, bases, builder.namespace)
+        tag_value, resolved_tag_field = _resolve_tag(cls, options, encode_fields)
+        config_obj = StructConfig(
+            tag=tag_value,
+            tag_field=resolved_tag_field,
+            weakref=cls.__weakrefoffset__ != 0,
+            dict=cls.__dictoffset__ != 0,
+            cache_hash=wants_hash_cache,
+            **flags,
         )
-        fields = _cls.__struct_fields__
-        struct_defaults = _cls.__struct_defaults__
-        annotations = dict(_struct_field_types(_cls))
-        first_default = len(fields) - len(struct_defaults)
-        defaults_name = {}
-
-        for index, field_name in enumerate(fields):
-            if index >= first_default:
-                defaults_name[field_name] = struct_defaults[index - first_default]
-
+        type.__setattr__(cls, "__rune_options__", options)
+        type.__setattr__(cls, "__rune_config__", config_obj)
+        type.__setattr__(cls, "__rune_positional__", positional)
+        _struct_finalize(cls, fields, encode_fields, defaults, len(fields) - positional, config_obj)
+        resolved_types = dict(_struct_field_types(cls))
+        field_order = list(inherited_order)
+        field_order.extend(
+            name for name in original_order if name in fields and name not in inherited_order
+        )
+        field_indexes = {name: index for index, name in enumerate(fields)}
+        first_default = len(fields) - len(defaults)
         model_fields = {}
-
-        for field_name in original_order:
+        for field_name in field_order:
+            index = field_indexes[field_name]
             default = NODEFAULT
             default_factory = NODEFAULT
-
-            if field_name in defaults_name:
-                value = defaults_name[field_name]
-
+            if index >= first_default:
+                value = defaults[index - first_default]
                 if isinstance(value, _DefaultFactory):
                     default_factory = value.factory
                 else:
                     default = value
-
             model_fields[field_name] = FieldInfo(
-                annotation=annotations.get(field_name, Any),
+                annotation=resolved_types.get(field_name, Any),
                 default=default,
                 default_factory=default_factory,
             )
-
-        type.__setattr__(
-            _cls,
-            "__model_fields__",
-            MappingProxyType(model_fields),
-        )
-        return _cls
+        type.__setattr__(cls, "__model_fields__", MappingProxyType(model_fields))
+        return cls
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         if _VALIDATING.get():
             return super().__call__(*args, **kwargs)
-
         bound = self.__signature__.bind_partial(*args, **kwargs)
         return self.model_validate(bound.arguments)
 
@@ -108,10 +197,53 @@ class BaseModelMeta(StructMeta):
     def model_fields(cls) -> Mapping[str, FieldInfo]:
         return cls.__model_fields__
 
+    @property
+    def __struct_fields__(cls) -> tuple[str, ...]:
+        return cls.__dict__["__rune_struct__"].fields
 
-# TODO: Remove Struct completely once the functionality ot he base model has been implemented
-class BaseModel(Struct, metaclass=BaseModelMeta):
-    model_config = {  # noqa
+    @property
+    def __struct_encode_fields__(cls) -> tuple[str, ...]:
+        return cls.__dict__["__rune_struct__"].encode_fields
+
+    @property
+    def __struct_defaults__(cls) -> tuple[Any, ...]:
+        return cls.__dict__["__rune_struct__"].defaults
+
+    @property
+    def __struct_config__(cls) -> StructConfig:
+        return cls.__dict__["__rune_config__"]
+
+    @property
+    def __match_args__(cls) -> tuple[str, ...]:
+        return cls.__struct_fields__[: cls.__dict__["__rune_positional__"]]
+
+    @property
+    def __signature__(cls) -> Signature:
+        fields = cls.__struct_fields__
+        defaults = cls.__struct_defaults__
+        positional = cls.__dict__["__rune_positional__"]
+        types = dict(_struct_field_types(cls))
+        first_default = len(fields) - len(defaults)
+        parameters = []
+        for index, field_name in enumerate(fields):
+            default = defaults[index - first_default] if index >= first_default else NODEFAULT
+            if type(default) is _DefaultFactory:
+                default = default.factory()
+            kind = Parameter.POSITIONAL_OR_KEYWORD if index < positional else Parameter.KEYWORD_ONLY
+            parameters.append(
+                Parameter(
+                    field_name,
+                    kind,
+                    default=Parameter.empty if default is NODEFAULT else default,
+                    annotation=types.get(field_name, Parameter.empty),
+                )
+            )
+        return Signature(parameters)
+
+
+class BaseModel(_StructMixin, _StructMethods, metaclass=BaseModelMeta):
+    __rune_model_root__ = True
+    model_config: ClassVar[dict[str, Any]] = {
         "strict": False,
         "from_attributes": False,
     }
@@ -156,7 +288,19 @@ class BaseModel(Struct, metaclass=BaseModelMeta):
     ) -> Self:
         if strict is None:
             strict = cls.model_config.get("strict", False)
-        return TypeAdapter(cls).validate_json(data, strict=strict)
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        elif isinstance(data, bytearray):
+            data = bytes(data)
+        decoders = cls.__dict__.get("__model_json_decoders__")
+        if decoders is None:
+            decoders = {}
+            type.__setattr__(cls, "__model_json_decoders__", decoders)
+        decoder = decoders.get(strict)
+        if decoder is None:
+            decoder = json.Decoder(cls, strict=strict)
+            decoders[strict] = decoder
+        return cast(Self, decoder.decode(data))
 
     @classmethod
     def model_json_schema(cls) -> dict[str, Any]:
@@ -181,7 +325,13 @@ class BaseModel(Struct, metaclass=BaseModelMeta):
         return result
 
     def model_dump_json(self) -> str:
-        return json.encode(self).decode("utf-8")
+        cls = type(self)
+        encoder = cls.__dict__.get("__model_json_encoder__")
+
+        if encoder is None:
+            encoder = json.Encoder()
+            type.__setattr__(cls, "__model_json_encoder__", encoder)
+        return encoder.encode_str(self)
 
     def model_copy(
         self,

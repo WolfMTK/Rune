@@ -44,7 +44,6 @@ cached_objects! {
     resolve_type_alias => "rune.struct"."resolve_type_alias",
     struct_lookup_cache => "rune.rune"."_struct_lookup_cache",
     struct_field_types => "rune.struct"."_struct_field_types",
-    struct_meta => "rune.struct"."StructMeta",
     object_type => "builtins"."object",
     meta_type => "rune.meta"."Meta",
     default_factory_type => "rune.struct"."_DefaultFactory",

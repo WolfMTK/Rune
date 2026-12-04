@@ -14,7 +14,7 @@ use pyo3::{
 
 use crate::{
     common::{
-        classes::{check_instantiable_alias, has_default_call, struct_info},
+        classes::{check_instantiable_alias, has_default_call, has_own_struct_info, struct_info},
         macros::first_matching_kind,
         py_typing::{
             abc_collection, abc_mapping, abc_mutable_mapping, abc_mutable_sequence,
@@ -326,7 +326,7 @@ impl Constructor {
             return Ok(Self::Init);
         };
         let py = ty.py();
-        if !has_default_call(class)? {
+        if !has_default_call(class)? && !has_own_struct_info(class)? {
             return Ok(Self::Init);
         }
         Ok(Self::Direct {

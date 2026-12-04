@@ -253,7 +253,7 @@ def _check_default(name: str, value: Any) -> Any:
             )
         return _DefaultFactory(type(value))
     cls = type(value)
-    if isinstance(cls, StructMeta) and not cls.__struct_config__.frozen:
+    if hasattr(cls, "__rune_struct__") and not cls.__struct_config__.frozen:
         raise TypeError(
             f"Using a mutable struct object ({value!r}) as a default value is unsafe. "
             "Either configure a `default_factory` for this field, or set "
@@ -284,7 +284,7 @@ class _Builder:
             self.has_weakref = True
         if base.__dictoffset__:
             self.has_dict = True
-        if not isinstance(base, StructMeta):
+        if "__rune_struct__" not in base.__dict__:
             if base.__dictoffset__:
                 self.has_non_slots_bases = True
             for attribute in ("__init__", "__new__"):
@@ -662,9 +662,8 @@ def _rebuild(cls: type, kwargs: dict[str, Any]) -> Any:
     return cls(**kwargs)
 
 
-class Struct(_StructMixin, metaclass=StructMeta):
+class _StructMethods:
     __slots__ = ()
-    __module__ = "rune"
 
     @property
     def __struct_fields__(self) -> tuple[str, ...]:
@@ -762,6 +761,11 @@ class Struct(_StructMixin, metaclass=StructMeta):
         return _rebuild, (cls, dict(zip(cls.__struct_fields__, values, strict=True)))
 
 
+class Struct(_StructMixin, _StructMethods, metaclass=StructMeta):
+    __slots__ = ()
+    __module__ = "rune"
+
+
 _root = Struct
 
 
@@ -811,7 +815,7 @@ def defstruct(
     return StructMeta(name, (_root,) if bases is None else bases, body, **options)
 
 
-def _struct_field_types(cls: StructMeta) -> Fields:
+def _struct_field_types(cls: type) -> Fields:
     cached = cls.__dict__.get("__rune_field_types__")
     if cached is not None:
         return cached
@@ -850,11 +854,11 @@ def resolve_namedtuple_fields(tp: Any) -> Fields:
     return tuple((name, _substitute(hint, mapping)) for name, hint in hints.items())
 
 
-def _is_struct_type(obj: Any) -> TypeGuard[StructMeta]:
-    return isinstance(obj, StructMeta) and obj is not Struct
+def _is_struct_type(obj: Any) -> TypeGuard[type]:
+    return isinstance(obj, type) and "__rune_struct__" in obj.__dict__ and obj is not Struct
 
 
-def _own_annotations(cls: StructMeta) -> dict[str, Any]:
+def _own_annotations(cls: type) -> dict[str, Any]:
     cached = cls.__dict__.get("__struct_annotations__")
     if cached is not None:
         return cached
@@ -895,7 +899,7 @@ def _base_mapping(base: Any, base_origin: type, mapping: TypeMapping) -> TypeMap
     }
 
 
-def _fields(cls: StructMeta, mapping: TypeMapping) -> dict[str, Any]:
+def _fields(cls: type, mapping: TypeMapping) -> dict[str, Any]:
     fields: dict[str, Any] = {}
     for base in cls.__dict__.get("__orig_bases__", cls.__bases__):
         base_origin = get_origin(base) or base

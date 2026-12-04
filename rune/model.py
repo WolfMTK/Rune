@@ -36,116 +36,23 @@ class BaseModelMeta(type):
         **struct_options: Any,
     ) -> Any:
         if namespace.pop("__rune_model_root__", False):
-            cls = type.__new__(mcls, name, bases, namespace)
-            options = _Options()
-            type.__setattr__(cls, "__rune_options__", options)
-            type.__setattr__(cls, "__rune_config__", _ROOT_CONFIG)
-            type.__setattr__(cls, "__rune_positional__", 0)
-            _struct_finalize(cls, (), (), (), 0, _ROOT_CONFIG)
-            type.__setattr__(cls, "__model_fields__", MappingProxyType({}))
-            mcls._root = cls
-            return cls
+            return mcls._create_root(name, bases, namespace)
 
-        for attribute in ("__init__", "__new__", "__slots__"):
-            if attribute in namespace:
-                raise TypeError(f"BaseModel types cannot define {attribute}")
-
-        if not any("__rune_struct__" in base.__dict__ for base in bases):
-            bases = (*(base for base in bases if base is not object), mcls._root)
-
-        config: dict[str, Any] = {}
-        for base in reversed(bases):
-            base_config = getattr(base, "model_config", None)
-            if isinstance(base_config, Mapping):
-                config.update(base_config)
-        owner_config = namespace.get("model_config", {})
-        if not isinstance(owner_config, Mapping):
-            raise TypeError("model_config must be a mapping")
-        config.update(owner_config)
-        namespace["model_config"] = config
-        annotations = _namespace_annotations(namespace)
-        original_order = tuple(annotations)
-        required = {}
-        optional = {}
-        for field_name, annotation in annotations.items():
-            if field_name not in namespace:
-                required[field_name] = annotation
-            else:
-                optional[field_name] = annotation
-        namespace["__annotations__"] = {**required, **optional}
-
+        BaseModelMeta._validate_namespace(namespace)
+        bases = mcls._prepare_bases(bases)
+        original_order = mcls._prepare_namespace(bases, namespace)
         builder = _Builder(dict(namespace))
+
         for base in reversed(bases):
             builder.collect_base(base)
+
         inherited_order = tuple(builder.defaults)
-
         builder.collect_fields(bool(struct_options.pop("kw_only", False)))
-
         fields, defaults, positional = builder.construct_fields()
         encode_fields = builder.construct_encode_fields(fields)
-        weakref = struct_options.pop("weakref", None)
-        dict_ = struct_options.pop("dict", None)
-        cache_hash = struct_options.pop("cache_hash", None)
-
-        allowed_options = {
-            "tag",
-            "tag_field",
-            "rename",
-            "omit_defaults",
-            "forbid_unknown_fields",
-            "frozen",
-            "eq",
-            "order",
-            "repr_omit_defaults",
-            "array_like",
-            "gc",
-        }
-        unknown = struct_options.keys() - allowed_options
-        if unknown:
-            key = next(iter(unknown))
-            raise TypeError(f"Unexpected class keyword argument: {key!r}")
-
-        options = builder.options
-        for key in ("tag", "tag_field", "rename"):
-            if key in struct_options:
-                setattr(options, key, struct_options[key])
-        for key in (
-            "frozen",
-            "eq",
-            "order",
-            "omit_defaults",
-            "forbid_unknown_fields",
-            "repr_omit_defaults",
-            "array_like",
-            "gc",
-        ):
-            if key in struct_options and struct_options[key] is not None:
-                options.flags[key] = bool(struct_options[key])
-
-        flags = {
-            key: getattr(_ROOT_CONFIG, key) if value is None else value
-            for key, value in options.flags.items()
-        }
-        wants_hash_cache = bool(cache_hash) if cache_hash is not None else builder.has_hash_slot
-        if wants_hash_cache and not flags["frozen"]:
-            raise ValueError("Cannot set cache_hash=True without frozen=True")
-        if cache_hash is False and builder.has_hash_slot:
-            raise ValueError(
-                "Cannot set `cache_hash=False` if base class already has `cache_hash=True`"
-            )
-        options.cache_hash = wants_hash_cache
-        if not flags["gc"]:
-            if builder.has_non_slots_bases:
-                raise ValueError(
-                    "Cannot set gc=False when inheriting from non-struct types with a __dict__"
-                )
-            if dict_ or builder.has_dict:
-                raise ValueError("Cannot set gc=False and dict=True")
-            if weakref or builder.has_weakref:
-                raise ValueError(
-                    "Cannot set gc=False and weakref=True at the same time, due to possible "
-                    "memory corruption"
-                )
+        dict_, flags, options, wants_hash_cache, weakref = BaseModelMeta._build_options(
+            builder, struct_options
+        )
         builder.construct_slots(weakref, dict_, wants_hash_cache)
         cls = type.__new__(mcls, name, bases, builder.namespace)
         tag_value, resolved_tag_field = _resolve_tag(cls, options, encode_fields)
@@ -187,11 +94,140 @@ class BaseModelMeta(type):
         type.__setattr__(cls, "__model_fields__", MappingProxyType(model_fields))
         return cls
 
+    @staticmethod
+    def _build_options(
+        builder: _Builder, struct_options: dict[str, Any]
+    ) -> tuple[Any, dict[Any, Any | Any], Any, bool, Any]:
+        weakref = struct_options.pop("weakref", None)
+        dict_ = struct_options.pop("dict", None)
+        cache_hash = struct_options.pop("cache_hash", None)
+
+        allowed_options = {
+            "tag",
+            "tag_field",
+            "rename",
+            "omit_defaults",
+            "forbid_unknown_fields",
+            "frozen",
+            "eq",
+            "order",
+            "repr_omit_defaults",
+            "array_like",
+            "gc",
+        }
+
+        if unknown := struct_options.keys() - allowed_options:
+            key = next(iter(unknown))
+            raise TypeError(f"Unexpected class keyword argument: {key!r}")
+
+        options = builder.options
+
+        for key in ("tag", "tag_field", "rename"):
+            if key in struct_options:
+                setattr(options, key, struct_options[key])
+
+        options.flags.update({
+            key: bool(value)
+            for key, value in struct_options.items()
+            if key in options.flags and value is not None
+        })
+        flags = {
+            key: getattr(_ROOT_CONFIG, key) if value is None else value
+            for key, value in options.flags.items()
+        }
+        wants_hash_cache = (
+            bool(cache_hash) if cache_hash is not None else builder.has_hash_slot
+        )
+
+        if wants_hash_cache and not flags["frozen"]:
+            raise ValueError("Cannot set cache_hash=True without frozen=True")
+
+        if cache_hash is False and builder.has_hash_slot:
+            raise ValueError(
+                "Cannot set `cache_hash=False` if base class already has `cache_hash=True`"
+            )
+
+        options.cache_hash = wants_hash_cache
+
+        if not flags["gc"]:
+            if builder.has_non_slots_bases:
+                raise ValueError(
+                    "Cannot set gc=False when inheriting from non-struct types with a __dict__"
+                )
+            if dict_ or builder.has_dict:
+                raise ValueError("Cannot set gc=False and dict=True")
+            if weakref or builder.has_weakref:
+                raise ValueError(
+                    "Cannot set gc=False and weakref=True at the same time, due to possible "
+                    "memory corruption"
+                )
+        return dict_, flags, options, wants_hash_cache, weakref
+
+    @staticmethod
+    def _prepare_namespace(bases: tuple[type, ...], namespace: dict[str, Any]) -> tuple[str, ...]:
+        config: dict[str, Any] = {}
+
+        for base in reversed(bases):
+            base_config = getattr(base, "model_config", None)
+            if isinstance(base_config, Mapping):
+                config.update(base_config)
+
+        if not isinstance(owner_config := namespace.get("model_config", {}), Mapping):
+            raise TypeError("model_config must be a mapping")
+
+        config.update(owner_config)
+        namespace["model_config"] = config
+        annotations = _namespace_annotations(namespace)
+        original_order = tuple(annotations)
+        namespace["__annotations__"] = dict(
+            sorted(
+                annotations.items(),
+                key=lambda item: item[0] in namespace,
+            )
+        )
+        return original_order
+
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         if _VALIDATING.get():
             return super().__call__(*args, **kwargs)
         bound = self.__signature__.bind_partial(*args, **kwargs)
         return self.model_validate(bound.arguments)
+
+    @classmethod
+    def _prepare_bases(
+        mcls,
+        bases: tuple[type, ...],
+    ) -> tuple[type, ...]:
+        if any("__rune_struct__" in base.__dict__ for base in bases):
+            return bases
+
+        return *(base for base in bases if base is not object), mcls._root
+
+    @classmethod
+    def _create_root(
+        mcls,
+        name: str,
+        bases: tuple[type, ...],
+        namespace: dict[str, Any],
+    ):
+        cls = type.__new__(mcls, name, bases, namespace)
+
+        type.__setattr__(cls, "__rune_options__", _Options())
+        type.__setattr__(cls, "__rune_config__", _ROOT_CONFIG)
+        type.__setattr__(cls, "__rune_positional__", 0)
+
+        _struct_finalize(cls, (), (), (), 0, _ROOT_CONFIG)
+
+        type.__setattr__(cls, "__model_fields__", MappingProxyType({}))
+
+        mcls._root = cls
+        return cls
+
+    @staticmethod
+    def _validate_namespace(namespace: dict[str, Any]):
+        for attribute in ("__init__", "__new__", "__slots__"):
+            if attribute in namespace:
+                raise TypeError(f"BaseModel types cannot define {attribute}")
 
     @property
     def model_fields(cls) -> Mapping[str, FieldInfo]:

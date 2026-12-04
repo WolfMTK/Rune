@@ -84,10 +84,9 @@ class BaseModelMeta(type):
     ) -> None:
         resolved_types = dict(_struct_field_types(cls))
         field_order = list(inherited_order) + [
-            name for name in original_order
-            if name in fields and name not in inherited_order
+            name for name in original_order if name in fields and name not in inherited_order
         ]
-        defaults_map = dict(zip(fields[len(fields) - len(defaults):], defaults))
+        defaults_map = dict(zip(fields[len(fields) - len(defaults) :], defaults, strict=False))
         model_fields = {}
 
         for field_name in field_order:
@@ -108,7 +107,6 @@ class BaseModelMeta(type):
 
         type.__setattr__(cls, "__model_fields__", MappingProxyType(model_fields))
 
-    
     @staticmethod
     def _finalize_class(
         cls: type,
@@ -140,8 +138,7 @@ class BaseModelMeta(type):
             len(fields) - positional,
             config,
         )
-        
-    
+
     @staticmethod
     def _build_options(
         builder: _Builder, struct_options: dict[str, Any]
@@ -174,18 +171,18 @@ class BaseModelMeta(type):
             if key in struct_options:
                 setattr(options, key, struct_options[key])
 
-        options.flags.update({
-            key: bool(value)
-            for key, value in struct_options.items()
-            if key in options.flags and value is not None
-        })
+        options.flags.update(
+            {
+                key: bool(value)
+                for key, value in struct_options.items()
+                if key in options.flags and value is not None
+            }
+        )
         flags = {
             key: getattr(_ROOT_CONFIG, key) if value is None else value
             for key, value in options.flags.items()
         }
-        wants_hash_cache = (
-            bool(cache_hash) if cache_hash is not None else builder.has_hash_slot
-        )
+        wants_hash_cache = bool(cache_hash) if cache_hash is not None else builder.has_hash_slot
 
         if wants_hash_cache and not flags["frozen"]:
             raise ValueError("Cannot set cache_hash=True without frozen=True")

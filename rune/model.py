@@ -83,30 +83,31 @@ class BaseModelMeta(type):
         original_order: tuple[str, ...],
     ) -> None:
         resolved_types = dict(_struct_field_types(cls))
-        field_order = list(inherited_order)
-        field_order.extend(
+        field_order = list(inherited_order) + [
             name for name in original_order
             if name in fields and name not in inherited_order
-        )
-        field_indexes = {name: index for index, name in enumerate(fields)}
-        first_default = len(fields) - len(defaults)
+        ]
+        defaults_map = dict(zip(fields[len(fields) - len(defaults):], defaults))
         model_fields = {}
+
         for field_name in field_order:
-            index = field_indexes[field_name]
-            default = NODEFAULT
-            default_factory = NODEFAULT
-            if index >= first_default:
-                value = defaults[index - first_default]
+            default = default_factory = NODEFAULT
+            value = defaults_map.get(field_name, NODEFAULT)
+
+            if value is not NODEFAULT:
                 if isinstance(value, _DefaultFactory):
-                    defautl_factory = value.factory
+                    default_factory = value.factory
                 else:
                     default = value
+
             model_fields[field_name] = FieldInfo(
                 annotation=resolved_types.get(field_name, Any),
                 default=default,
                 default_factory=default_factory,
             )
+
         type.__setattr__(cls, "__model_fields__", MappingProxyType(model_fields))
+
     
     @staticmethod
     def _finalize_class(

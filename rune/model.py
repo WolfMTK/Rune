@@ -85,19 +85,19 @@ class BaseModelMeta(type):
         resolved_types = dict(_struct_field_types(cls))
         field_order = list(inherited_order)
         field_order.extend(
-            name for name in original_orde
+            name for name in original_order
             if name in fields and name not in inherited_order
         )
         field_indexes = {name: index for index, name in enumerate(fields)}
-        firs_default = len(fields) - len(defaults)
+        first_default = len(fields) - len(defaults)
         model_fields = {}
         for field_name in field_order:
             index = field_indexes[field_name]
             default = NODEFAULT
             default_factory = NODEFAULT
             if index >= first_default:
-                value = defaults[index - first_defautls]
-                if isistance(value, _DefaultFactory):
+                value = defaults[index - first_default]
+                if isinstance(value, _DefaultFactory):
                     defautl_factory = value.factory
                 else:
                     default = value

@@ -55,35 +55,50 @@ class BaseModelMeta(type):
         )
         builder.construct_slots(weakref, dict_, wants_hash_cache)
         cls = type.__new__(mcls, name, bases, builder.namespace)
-        tag_value, resolved_tag_field = _resolve_tag(cls, options, encode_fields)
-        config_obj = StructConfig(
-            tag=tag_value,
-            tag_field=resolved_tag_field,
-            weakref=cls.__weakrefoffset__ != 0,
-            dict=cls.__dictoffset__ != 0,
-            cache_hash=wants_hash_cache,
-            **flags,
+        mcls._finalize_class(
+            cls,
+            builder,
+            options,
+            flags,
+            fields,
+            defaults,
+            encode_fields,
+            positional,
         )
-        type.__setattr__(cls, "__rune_options__", options)
-        type.__setattr__(cls, "__rune_config__", config_obj)
-        type.__setattr__(cls, "__rune_positional__", positional)
-        _struct_finalize(cls, fields, encode_fields, defaults, len(fields) - positional, config_obj)
+        mcls._register_model_fields(
+            cls,
+            fields,
+            defaults,
+            inherited_order,
+            original_order,
+        )
+        return cls
+
+    @staticmethod
+    def _register_model_fields(
+        cls: type,
+        fields: tuple[Any, ...],
+        defaults: tuple[Any, ...],
+        inherited_order: tuple[set, ...],
+        original_order: tuple[str, ...],
+    ) -> None:
         resolved_types = dict(_struct_field_types(cls))
         field_order = list(inherited_order)
         field_order.extend(
-            name for name in original_order if name in fields and name not in inherited_order
+            name for name in original_orde
+            if name in fields and name not in inherited_order
         )
         field_indexes = {name: index for index, name in enumerate(fields)}
-        first_default = len(fields) - len(defaults)
+        firs_default = len(fields) - len(defaults)
         model_fields = {}
         for field_name in field_order:
             index = field_indexes[field_name]
             default = NODEFAULT
             default_factory = NODEFAULT
             if index >= first_default:
-                value = defaults[index - first_default]
-                if isinstance(value, _DefaultFactory):
-                    default_factory = value.factory
+                value = defaults[index - first_defautls]
+                if isistance(value, _DefaultFactory):
+                    defautl_factory = value.factory
                 else:
                     default = value
             model_fields[field_name] = FieldInfo(
@@ -92,8 +107,40 @@ class BaseModelMeta(type):
                 default_factory=default_factory,
             )
         type.__setattr__(cls, "__model_fields__", MappingProxyType(model_fields))
-        return cls
-
+    
+    @staticmethod
+    def _finalize_class(
+        cls: type,
+        builder: _Builder,
+        options: _Options,
+        flags: dict[str, Any],
+        fields: tuple[str, ...],
+        defaults: tuple[Any, ...],
+        encode_fields: tuple[str, ...],
+        positional: int,
+    ) -> None:
+        tag_value, resolved_tag_field = _resolve_tag(cls, options, encode_fields)
+        config = StructConfig(
+            tag=tag_value,
+            tag_field=resolved_tag_field,
+            wakref=cls.__wakrefoffset__ != 0,
+            dict=cls.__dictoffset__ != 0,
+            cache_hash=options.cache_hash,
+            **flags,
+        )
+        type.__setattr__(cls, "__rune_options__", options)
+        type.__setattr__(cls, "__rune_config__", config)
+        type.__setattr__(cls, "__rune_positional__", positional)
+        _struct_finalize(
+            cls,
+            fields,
+            encode_fields,
+            defaults,
+            len(fields) - positional,
+            config,
+        )
+        
+    
     @staticmethod
     def _build_options(
         builder: _Builder, struct_options: dict[str, Any]

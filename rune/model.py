@@ -8,7 +8,10 @@ from typing import Any, ClassVar, Self, cast, get_origin
 
 from rune import json, to_builtins
 from rune._builder import _ModelLayoutBuilder
-from rune._fields import _collect_field_annotations, _namespace_annotations
+from rune._fields import (
+    _collect_field_definitions,
+    _namespace_annotations,
+)
 from rune._sentinel import NODEFAULT
 from rune.exceptions import ValidationError
 from rune.field import FieldInfo
@@ -65,21 +68,30 @@ def _class_cache(cls: type, name: str) -> dict[Any, Any]:
     return cache
 
 
-def _model_field_annotations(namespace: dict[str, Any]) -> tuple[tuple[str, Any], ...]:
+def _model_field_annotations(
+    namespace: dict[str, Any],
+) -> tuple[tuple[str, Any], ...]:
     return tuple(
-        (name, annotation)
-        for name, annotation in _collect_field_annotations(namespace)
-        if not name.startswith("_")
+        (definition.name, definition.annotation)
+        for definition in _collect_field_definitions(
+            namespace,
+            include_private=False,
+            exclude_descriptors=True,
+        )
     )
 
 
 def _build_signature(cls: type) -> Signature:
     parameters = []
+    model_fields = cls.__model_fields__
 
-    for name, info in cls.__model_fields__.items():
+    for name in cls.__struct_fields__:
+        info = model_fields[name]
         default = info.get_default()
+
         if default is NODEFAULT:
             default = Parameter.empty
+
         parameters.append(
             Parameter(
                 name,
@@ -125,12 +137,12 @@ class BaseModelMeta(type):
         bases = cls._prepare_bases(bases)
         original_order = cls._prepare_namespace(bases, namespace)
         field_infos = namespace["__rune_model_field_infos__"]
+        model_field_order = namespace["__rune_model_field_order__"]
         builder = _ModelLayoutBuilder(dict(namespace))
 
         for base in reversed(bases):
             builder.collect_base(base)
 
-        inherited_order = tuple(builder.defaults)
         layout_order = tuple(
             sorted(original_order, key=lambda field: not field_infos[field].is_required)
         )
@@ -164,10 +176,8 @@ class BaseModelMeta(type):
         )
         cls._register_model_fields(
             _cls,
-            fields,
             field_infos,
-            inherited_order,
-            original_order,
+            model_field_order,
         )
         inherited_computed = [
             name for base in bases for name in getattr(base, "__model_computed_fields__", ())
@@ -229,17 +239,9 @@ class BaseModelMeta(type):
     @staticmethod
     def _register_model_fields(
         cls: type,
-        fields: tuple[str, ...],
         field_infos: Mapping[str, FieldInfo],
-        inherited_order: tuple[str, ...],
-        original_order: tuple[str, ...],
+        field_order: tuple[str, ...],
     ) -> None:
-        field_set = frozenset(fields)
-        inherited = frozenset(inherited_order)
-        field_order = [
-            *inherited_order,
-            *(name for name in original_order if name in field_set and name not in inherited),
-        ]
         model_fields = {name: field_infos[name].copy() for name in field_order}
         metadata = {
             "__model_fields__": MappingProxyType(model_fields),
@@ -348,6 +350,7 @@ class BaseModelMeta(type):
         namespace: dict[str, Any],
     ) -> tuple[str, ...]:
         namespace["model_config"] = _merge_model_config(bases, namespace)
+
         annotations = _model_field_annotations(namespace)
         fields = _collect_model_fields(bases, namespace)
 
@@ -355,11 +358,13 @@ class BaseModelMeta(type):
             namespace.pop(field.name, None)
 
         namespace["__rune_model_field_infos__"] = {field.name: field.info for field in fields}
+        namespace["__rune_model_field_order__"] = tuple(field.name for field in fields)
         namespace["__annotations__"] = {
             name: annotation
             for name, annotation in _namespace_annotations(namespace).items()
             if not name.startswith("_")
         }
+
         return tuple(name for name, _ in annotations)
 
     @classmethod
@@ -523,10 +528,10 @@ class BaseModel(_StructMixin, _StructMethods, metaclass=BaseModelMeta):
             force_setattr(self, "__rune_fields_set__", current | {name})
 
     def __str__(self) -> str:
-        return " ".join(f"{name}={getattr(self, name)!r}" for name in type(self).__struct_fields__)
+        return " ".join(f"{name}={getattr(self, name)!r}" for name in type(self).__model_fields__)
 
     def __iter__(self):
-        for name in type(self).__struct_fields__:
+        for name in type(self).__model_fields__:
             yield name, getattr(self, name)
 
     @classmethod
@@ -597,20 +602,17 @@ class BaseModel(_StructMixin, _StructMethods, metaclass=BaseModelMeta):
             raise ValueError("mode must be `python` or `json`")
 
         cls = type(self)
-        fields = cls.__struct_fields__
-
+        model_fields = cls.__model_fields__
+        fields = tuple(model_fields)
         included = _normalize_field_filter(include, fields)
         excluded = _normalize_field_filter(exclude, fields)
         field_exclude = cls.__model_field_exclude__
         exclude_if = cls.__model_exclude_if__
         aliases = cls.__model_aliases__
         fields_set = self.__dict__.get("__rune_fields_set__") if exclude_unset else None
-
-        defaults = cls.__struct_defaults__
-        first_default = len(fields) - len(defaults)
         output: dict[str, Any] = {}
 
-        for index, name in enumerate(fields):
+        for name, info in model_fields.items():
             if included is not None and name not in included:
                 continue
 
@@ -628,12 +630,12 @@ class BaseModel(_StructMixin, _StructMethods, metaclass=BaseModelMeta):
             if exclude_none and value is None:
                 continue
 
-            if exclude_defaults and index >= first_default:
-                default = defaults[index - first_default]
-                if _is_default(value, default):
+            if exclude_defaults and info.default is not NODEFAULT:
+                if _is_default(value, info.default):
                     continue
 
             predicate = exclude_if.get(name)
+
             if predicate is not None and predicate(value):
                 continue
 
@@ -641,8 +643,19 @@ class BaseModel(_StructMixin, _StructMethods, metaclass=BaseModelMeta):
             output[target_name] = to_builtins(value)
 
         extras = self.__dict__.get("__rune_extra__")
+
         if extras:
-            output.update(extras)
+            for name, value in extras.items():
+                if included is not None and name not in included:
+                    continue
+
+                if excluded is not None and name in excluded:
+                    continue
+
+                if exclude_none and value is None:
+                    continue
+
+                output[name] = to_builtins(value)
 
         return output
 
@@ -733,7 +746,8 @@ def _normalize_field_filter(
 
 
 def _collect_model_fields(
-    bases: tuple[type, ...], namespace: dict[str, Any]
+    bases: tuple[type, ...],
+    namespace: dict[str, Any],
 ) -> tuple[_ModelField, ...]:
     fields = {}
 
@@ -746,16 +760,21 @@ def _collect_model_fields(
                 info=info.copy(),
             )
 
-    annotations = _model_field_annotations(namespace)
+    definitions = _collect_field_definitions(
+        namespace,
+        include_private=False,
+        exclude_descriptors=True,
+    )
 
-    for name, annotation in annotations:
-        info = FieldInfo.from_annotation(annotation)
+    for definition in definitions:
+        name = definition.name
+        info = FieldInfo.from_annotation(definition.annotation)
         inherited = fields.get(name)
 
         if inherited is not None:
             info = inherited.info.copy().merge(info)
 
-        assigned = namespace.get(name, NODEFAULT)
+        assigned = definition.default if definition.has_default else NODEFAULT
 
         if isinstance(assigned, FieldInfo):
             info = info.merge(assigned)
@@ -764,12 +783,15 @@ def _collect_model_fields(
                 info.default, info.default_factory = assigned.default, NODEFAULT
             elif assigned.default_factory is not NODEFAULT:
                 info.default, info.default_factory = NODEFAULT, assigned.default_factory
+
             if assigned.alias is not None:
                 info.alias = assigned.alias
                 info._attributes_set |= {"alias"}
+
             if assigned.exclude is not None:
                 info.exclude = assigned.exclude
                 info._attributes_set |= {"exclude"}
+
             if assigned.exclude_if is not None:
                 info.exclude_if = assigned.exclude_if
                 info._attributes_set |= {"exclude_if"}

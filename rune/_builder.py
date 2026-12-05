@@ -1,7 +1,7 @@
 from collections.abc import Mapping
 from typing import Any
 
-from rune import NODEFAULT
+from rune._sentinel import NODEFAULT
 from rune.field import FieldInfo
 from rune.rune import _StructMixin
 from rune.struct import (

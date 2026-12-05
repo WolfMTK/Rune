@@ -1,6 +1,6 @@
 from typing import Annotated, Any, Self, cast, get_args, get_origin
 
-from rune.struct import NODEFAULT
+from rune._sentinel import NODEFAULT
 
 
 class FieldInfo:

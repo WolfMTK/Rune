@@ -13,7 +13,7 @@ from typing import (
     overload,
 )
 
-from rune._fields import _collect_field_annotations
+from rune._fields import _collect_field_definitions
 from rune._sentinel import NODEFAULT
 from rune.rune import (
     _struct_copy,
@@ -317,7 +317,9 @@ class _Builder:
     def collect_fields(self, kw_only: bool) -> None:
         namespace = self.namespace
 
-        for name, _ in _collect_field_annotations(namespace):
+        for definition in _collect_field_definitions(namespace):
+            name = definition.name
+
             if name in _FORBIDDEN_FIELD_NAMES:
                 raise TypeError(f"Cannot have a struct field named {name!r}")
 

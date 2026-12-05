@@ -3,11 +3,11 @@ from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from inspect import Parameter, Signature
-from operator import itemgetter
 from types import MappingProxyType
 from typing import Any, ClassVar, Self, cast, get_origin
 
 from rune import json, to_builtins
+from rune._builder import _ModelLayoutBuilder
 from rune._fields import _collect_field_annotations, _namespace_annotations
 from rune._sentinel import NODEFAULT
 from rune.exceptions import ValidationError
@@ -16,12 +16,9 @@ from rune.rune import _struct_finalize, _StructMixin, convert, force_setattr
 from rune.struct import (
     _ROOT_CONFIG,
     StructConfig,
-    _Builder,
-    _DefaultFactory,
     _is_default,
     _Options,
     _resolve_tag,
-    _struct_field_types,
     _StructMethods,
 )
 from rune.struct import (
@@ -68,26 +65,30 @@ def _class_cache(cls: type, name: str) -> dict[Any, Any]:
     return cache
 
 
+def _model_field_annotations(namespace: dict[str, Any]) -> tuple[tuple[str, Any], ...]:
+    return tuple(
+        (name, annotation)
+        for name, annotation in _collect_field_annotations(namespace)
+        if not name.startswith("_")
+    )
+
+
 def _build_signature(cls: type) -> Signature:
-    fields = cls.__struct_fields__
-    defaults = cls.__struct_defaults__
-    positional = cls.__dict__["__rune_positional__"]
-    types = dict(_struct_field_types(cls))
-    first_default = len(fields) - len(defaults)
     parameters = []
-    for index, field_name in enumerate(fields):
-        default = defaults[index - first_default] if index >= first_default else NODEFAULT
-        if type(default) is _DefaultFactory:
-            default = NODEFAULT
-        kind = Parameter.POSITIONAL_OR_KEYWORD if index < positional else Parameter.KEYWORD_ONLY
+
+    for name, info in cls.__model_fields__.items():
+        default = info.get_default()
+        if default is NODEFAULT:
+            default = Parameter.empty
         parameters.append(
             Parameter(
-                field_name,
-                kind,
-                default=Parameter.empty if default is NODEFAULT else default,
-                annotation=types.get(field_name, Parameter.empty),
+                name,
+                Parameter.POSITIONAL_OR_KEYWORD,
+                default=default,
+                annotation=info.annotation,
             )
         )
+
     return Signature(parameters)
 
 
@@ -98,6 +99,13 @@ class _ClassOptions:
     options: _Options
     hash_cache: bool
     weakref: Any
+
+
+@dataclass(slots=True)
+class _ModelField:
+    name: str
+    info: FieldInfo
+    kw_only: bool = False
 
 
 class BaseModelMeta(type):
@@ -116,18 +124,36 @@ class BaseModelMeta(type):
         BaseModelMeta._validate_namespace(bases, namespace)
         bases = cls._prepare_bases(bases)
         original_order = cls._prepare_namespace(bases, namespace)
-        builder = _Builder(dict(namespace))
+        field_infos = namespace["__rune_model_field_infos__"]
+        builder = _ModelLayoutBuilder(dict(namespace))
 
         for base in reversed(bases):
             builder.collect_base(base)
 
         inherited_order = tuple(builder.defaults)
-        builder.collect_fields(bool(struct_options.pop("kw_only", False)))
+        layout_order = tuple(
+            sorted(original_order, key=lambda field: not field_infos[field].is_required)
+        )
+        builder.collect_fields(
+            field_infos=field_infos,
+            field_order=layout_order,
+            kw_only=bool(struct_options.pop("kw_only", False)),
+        )
         fields, defaults, positional = builder.construct_fields()
         encode_fields = builder.construct_encode_fields(fields)
         built = BaseModelMeta._build_options(builder, struct_options)
-        builder.construct_slots(built.weakref, built.dict_, built.hash_cache)
-        _cls = type.__new__(cls, name, bases, builder.namespace, **struct_options)
+        builder.construct_slots(
+            built.weakref,
+            built.dict_,
+            built.hash_cache,
+        )
+        _cls = type.__new__(
+            cls,
+            name,
+            bases,
+            builder.namespace,
+            **struct_options,
+        )
         cls._finalize_class(
             _cls,
             built,
@@ -139,7 +165,7 @@ class BaseModelMeta(type):
         cls._register_model_fields(
             _cls,
             fields,
-            defaults,
+            field_infos,
             inherited_order,
             original_order,
         )
@@ -204,37 +230,17 @@ class BaseModelMeta(type):
     def _register_model_fields(
         cls: type,
         fields: tuple[str, ...],
-        defaults: tuple[Any, ...],
+        field_infos: Mapping[str, FieldInfo],
         inherited_order: tuple[str, ...],
         original_order: tuple[str, ...],
     ) -> None:
-        resolved_types = dict(_struct_field_types(cls))
-        field_infos = cls.__dict__.get("__rune_model_field_infos__", {})
         field_set = frozenset(fields)
         inherited = frozenset(inherited_order)
         field_order = [
             *inherited_order,
-            *(n for n in original_order if n in field_set and n not in inherited),
+            *(name for name in original_order if name in field_set and name not in inherited),
         ]
-        defaults_map = dict(zip(fields[len(fields) - len(defaults) :], defaults, strict=False))
-        model_fields = {}
-
-        for name in field_order:
-            annotated = FieldInfo.from_annotation(resolved_types.get(name, Any))
-            inherited_info = field_infos.get(name)
-            info = annotated if inherited_info is None else inherited_info.copy().merge(annotated)
-            info.annotation = annotated.annotation
-            info.default = NODEFAULT
-            info.default_factory = NODEFAULT
-            value = defaults_map.get(name, NODEFAULT)
-
-            if isinstance(value, _DefaultFactory):
-                info.default_factory = value.factory
-            elif value is not NODEFAULT:
-                info.default = value
-
-            model_fields[name] = info
-
+        model_fields = {name: field_infos[name].copy() for name in field_order}
         metadata = {
             "__model_fields__": MappingProxyType(model_fields),
             "__model_aliases__": MappingProxyType(
@@ -251,6 +257,7 @@ class BaseModelMeta(type):
                 }
             ),
         }
+
         for key, value in metadata.items():
             type.__setattr__(cls, key, value)
 
@@ -286,13 +293,12 @@ class BaseModelMeta(type):
 
     @staticmethod
     def _build_options(
-        builder: _Builder,
+        builder: _ModelLayoutBuilder,
         struct_options: dict[str, Any],
     ) -> _ClassOptions:
         weakref = struct_options.pop("weakref", None)
         dict_ = struct_options.pop("dict", None)
         cache_hash = struct_options.pop("cache_hash", None)
-
         options = builder.options
 
         for key in ("tag", "tag_field", "rename"):
@@ -333,6 +339,7 @@ class BaseModelMeta(type):
                     "Cannot set gc=False and weakref=True at the same time, due to possible "
                     "memory corruption"
                 )
+
         return _ClassOptions(dict_, flags, options, wants_hash_cache, weakref)
 
     @staticmethod
@@ -341,73 +348,19 @@ class BaseModelMeta(type):
         namespace: dict[str, Any],
     ) -> tuple[str, ...]:
         namespace["model_config"] = _merge_model_config(bases, namespace)
-        model_fields = {}
+        annotations = _model_field_annotations(namespace)
+        fields = _collect_model_fields(bases, namespace)
 
-        for base in reversed(bases):
-            inherited_fields = getattr(base, "__model_fields__", {})
-            model_fields.update(
-                {name: field_info.copy() for name, field_info in inherited_fields.items()}
-            )
+        for field in fields:
+            namespace.pop(field.name, None)
 
-        field_annotations = tuple(
-            (name, annotation)
-            for name, annotation in _collect_field_annotations(namespace)
+        namespace["__rune_model_field_infos__"] = {field.name: field.info for field in fields}
+        namespace["__annotations__"] = {
+            name: annotation
+            for name, annotation in _namespace_annotations(namespace).items()
             if not name.startswith("_")
-        )
-        original_order = tuple(map(itemgetter(0), field_annotations))
-
-        for name, annotation in field_annotations:
-            assigned = namespace.get(name, NODEFAULT)
-
-            inherited = model_fields.get(name)
-            info = inherited.copy() if inherited is not None else FieldInfo()
-            annotated = FieldInfo.from_annotation(annotation)
-            info = info.merge(annotated)
-            info.annotation = annotated.annotation
-
-            if isinstance(assigned, FieldInfo):
-                info = info.merge(assigned)
-            elif isinstance(assigned, _StructField):
-                if assigned.default is not NODEFAULT:
-                    info.default, info.default_factory = assigned.default, NODEFAULT
-                elif assigned.default_factory is not NODEFAULT:
-                    info.default, info.default_factory = NODEFAULT, assigned.default_factory
-                if assigned.alias is not None:
-                    info.alias = assigned.alias
-                    info._attributes_set |= {"alias"}
-                if assigned.exclude is not None:
-                    info.exclude = assigned.exclude
-                    info._attributes_set |= {"exclude"}
-                if assigned.exclude_if is not None:
-                    info.exclude_if = assigned.exclude_if
-                    info._attributes_set |= {"exclude_if"}
-            elif assigned is not NODEFAULT:
-                if info.default is not NODEFAULT or info.default_factory is not NODEFAULT:
-                    raise TypeError(f"Field {name!r} has multiple default definitions")
-                info.default, info.default_factory = assigned, NODEFAULT
-
-            model_fields[name] = info
-
-            if info.default_factory is not NODEFAULT:
-                namespace[name] = _StructField(NODEFAULT, info.default_factory, None)
-            elif info.default is not NODEFAULT:
-                namespace[name] = info.default
-            else:
-                namespace.pop(name, None)
-
-        namespace["__rune_model_field_infos__"] = model_fields
-        annotations = _namespace_annotations(namespace)
-        namespace["__annotations__"] = dict(
-            sorted(
-                (
-                    (name, annotation)
-                    for name, annotation in annotations.items()
-                    if not name.startswith("_")
-                ),
-                key=lambda item: item[0] in namespace,
-            )
-        )
-        return original_order
+        }
+        return tuple(name for name, _ in annotations)
 
     @classmethod
     def _prepare_bases(
@@ -777,3 +730,59 @@ def _normalize_field_filter(
         raise ValueError(f"Unknown field(s): {', '.join(map(str, unknown))}")
 
     return result
+
+
+def _collect_model_fields(
+    bases: tuple[type, ...], namespace: dict[str, Any]
+) -> tuple[_ModelField, ...]:
+    fields = {}
+
+    for base in reversed(bases):
+        inherited = getattr(base, "__model_fields__", {})
+
+        for name, info in inherited.items():
+            fields[name] = _ModelField(
+                name=name,
+                info=info.copy(),
+            )
+
+    annotations = _model_field_annotations(namespace)
+
+    for name, annotation in annotations:
+        info = FieldInfo.from_annotation(annotation)
+        inherited = fields.get(name)
+
+        if inherited is not None:
+            info = inherited.info.copy().merge(info)
+
+        assigned = namespace.get(name, NODEFAULT)
+
+        if isinstance(assigned, FieldInfo):
+            info = info.merge(assigned)
+        elif isinstance(assigned, _StructField):
+            if assigned.default is not NODEFAULT:
+                info.default, info.default_factory = assigned.default, NODEFAULT
+            elif assigned.default_factory is not NODEFAULT:
+                info.default, info.default_factory = NODEFAULT, assigned.default_factory
+            if assigned.alias is not None:
+                info.alias = assigned.alias
+                info._attributes_set |= {"alias"}
+            if assigned.exclude is not None:
+                info.exclude = assigned.exclude
+                info._attributes_set |= {"exclude"}
+            if assigned.exclude_if is not None:
+                info.exclude_if = assigned.exclude_if
+                info._attributes_set |= {"exclude_if"}
+        elif assigned is not NODEFAULT:
+            if info.default is not NODEFAULT or info.default_factory is not NODEFAULT:
+                raise TypeError(f"Field {name!r} has multiple default definitions")
+
+            info.default = assigned
+            info._attributes_set |= {"default"}
+
+        if info.default is not NODEFAULT and info.default_factory is not NODEFAULT:
+            raise TypeError(f"Field {name!r} cannot define both default and default_factory")
+
+        fields[name] = _ModelField(name=name, info=info)
+
+    return tuple(fields.values())

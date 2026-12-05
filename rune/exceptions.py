@@ -8,3 +8,19 @@ class DecodeError(Exception):
 
 class ValidationError(DecodeError):
     """The message didn't match the expected schema."""
+
+    def __init__(self, message: str = "", details: list[dict] | None = None) -> None:
+        super().__init__(message)
+        self._details = details
+
+    def errors(self, *, include_url: bool = True) -> list[dict]:
+        if self._details is not None:
+            return list(self._details)
+        return [
+            {
+                "type": "value_error",
+                "loc": (),
+                "msg": str(self),
+                "input": None,
+            }
+        ]

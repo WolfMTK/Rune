@@ -1,28 +1,179 @@
-from typing import Any
+from typing import Annotated, Any, Self, cast, get_args, get_origin
 
 from rune.struct import NODEFAULT
 
 
 class FieldInfo:
-    __slots__ = ("annotation", "default", "default_factory")
+    __slots__ = (
+        "_attributes_set",
+        "alias",
+        "annotation",
+        "default",
+        "default_factory",
+        "description",
+        "examples",
+        "exclude",
+        "exclude_if",
+        "metadata",
+        "repr",
+        "serialization_alias",
+        "title",
+        "validation_alias",
+    )
 
-    # TODO: Move NODEFAULT to the type
     def __init__(
-        self, annotation: Any, default: Any = NODEFAULT, default_factory: Any = NODEFAULT
+        self,
+        *,
+        annotation: Any = Any,
+        default: Any = NODEFAULT,
+        default_factory: Any = NODEFAULT,
+        alias: str | None = None,
+        validation_alias: Any = None,
+        serialization_alias: str | None = None,
+        title: str | None = None,
+        description: str | None = None,
+        examples: tuple[Any, ...] | list[Any] | None = None,
+        exclude: bool | None = None,
+        exclude_if: Any = None,
+        repr: bool = True,
     ) -> None:
+        if default is not NODEFAULT and default_factory is not NODEFAULT:
+            raise TypeError("Cannot set both `default` and `default_factory`")
+
+        if default_factory is not NODEFAULT and not callable(default_factory):
+            raise TypeError("default_factory must be callable")
+
+        for name, value in (
+            ("alias", alias),
+            ("serialization_alias", serialization_alias),
+            ("title", title),
+            ("description", description),
+        ):
+            if value is not None and not isinstance(value, str):
+                raise TypeError(f"{name} must be a str or None")
+
+        self.repr = repr
+        self.exclude = exclude
+        self.exclude_if = exclude_if
+        self.examples = examples
+        self.description = description
+        self.title = title
+        self.serialization_alias = serialization_alias
+        self.validation_alias = validation_alias
+        self.alias = alias
         self.default_factory = default_factory
         self.default = default
         self.annotation = annotation
+        self.metadata: tuple[Any, ...] = ()
+        self._attributes_set = frozenset(
+            name
+            for name, value in (
+                ("default", default),
+                ("default_factory", default_factory),
+                ("alias", alias),
+                ("validation_alias", validation_alias),
+                ("serialization_alias", serialization_alias),
+                ("title", title),
+                ("description", description),
+                ("examples", examples),
+                ("exclude", exclude),
+                ("exclude_if", exclude_if),
+                ("repr", repr),
+            )
+            if value is not NODEFAULT and value is not None
+        )
+
+    def __repr__(self) -> str:
+        annotation = getattr(self.annotation, "__name__", None) or repr(self.annotation)
+        parts = [f"annotation={annotation}"]
+        if self.is_required:
+            parts.append("required=True")
+        else:
+            parts.append("required=False")
+            if self.default is not NODEFAULT:
+                parts.append(f"default={self.default!r}")
+            elif self.default_factory is not NODEFAULT:
+                factory = getattr(self.default_factory, "__name__", None) or repr(
+                    self.default_factory
+                )
+                parts.append(f"default_factory={factory}")
+        return f"FieldInfo({', '.join(parts)})"
+
+    @classmethod
+    def from_annotation(
+        cls,
+        annotation: Any,
+        default: Any = NODEFAULT,
+    ) -> Self:
+        metadata = []
+
+        while get_origin(annotation) is Annotated:
+            args = get_args(annotation)
+            annotation = args[0]
+            metadata.extend(args[1:])
+
+        result = cls(annotation=annotation)
+
+        for item in metadata:
+            if isinstance(item, cls):
+                result = result.merge(item)
+            else:
+                result.metadata += (item,)
+
+        if isinstance(default, cls):
+            result = result.merge(default)
+        elif default is not NODEFAULT:
+            if result.default is not NODEFAULT or result.default_factory is not NODEFAULT:
+                raise TypeError(
+                    "Field default is specified both in Annotated metadata and as a class attribute"
+                )
+            result.default = default
+            result._attributes_set = result._attributes_set | {"default"}
+
+        return result
 
     @property
     def is_required(self) -> bool:
         return self.default is NODEFAULT and self.default_factory is NODEFAULT
 
-    def __repr__(self) -> str:
-        return (
-            f"ModelField("
-            f"annotation={self.annotation!r}, "
-            f"default={self.default!r}, "
-            f"default_factory={self.default_factory!r}"
-            ")"
+    def get_default(self, *, call_factory: bool = False) -> Any:
+        if self.default is not NODEFAULT:
+            return self.default
+
+        if self.default_factory is not NODEFAULT:
+            return self.default_factory() if call_factory else NODEFAULT
+
+        return NODEFAULT
+
+    def merge(self, other: Self) -> Self:
+        result = self.copy()
+
+        for name in other._attributes_set:
+            setattr(result, name, getattr(other, name))
+
+        result.metadata += other.metadata
+        result._attributes_set = result._attributes_set | other._attributes_set
+
+        if result.default is not NODEFAULT and result.default_factory is not NODEFAULT:
+            raise TypeError("Cannot specify both default and default_factory")
+
+        return result
+
+    def copy(self) -> Self:
+        result = type(self)(
+            annotation=self.annotation,
+            default=self.default,
+            default_factory=self.default_factory,
+            alias=self.alias,
+            validation_alias=self.validation_alias,
+            serialization_alias=self.serialization_alias,
+            title=self.title,
+            description=self.description,
+            examples=self.examples,
+            exclude=self.exclude,
+            exclude_if=self.exclude_if,
+            repr=self.repr,
         )
+        result.metadata = self.metadata
+        result._attributes_set = self._attributes_set
+        return cast(Self, result)

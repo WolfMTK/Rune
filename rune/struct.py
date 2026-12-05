@@ -5,7 +5,6 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import (
     TYPE_CHECKING,
     Any,
-    ClassVar,
     TypeGuard,
     TypeVar,
     get_args,
@@ -14,7 +13,8 @@ from typing import (
     overload,
 )
 
-from rune._fields import _is_class_var, _namespace_annotations
+from rune._fields import _collect_field_annotations
+from rune._sentinel import NODEFAULT
 from rune.rune import (
     _struct_copy,
     _struct_finalize,
@@ -57,25 +57,6 @@ _FLAG_DEFAULTS = {name: name in ("eq", "gc") for name in _FLAG_OPTIONS}
 _INVALID_RENAMED_CHARACTERS = frozenset(chr(code) for code in range(0x20)) | {"\\", '"'}
 
 
-class _NoDefault:
-    __slots__ = ()
-    _instance: ClassVar["_NoDefault | None"] = None
-
-    def __new__(cls) -> "_NoDefault":
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-        return cls._instance
-
-    def __repr__(self) -> str:
-        return "NODEFAULT"
-
-    def __reduce__(self) -> str:
-        return "NODEFAULT"
-
-
-NODEFAULT: Any = _NoDefault()
-
-
 class _DefaultFactory:
     __slots__ = ("factory",)
 
@@ -87,12 +68,26 @@ class _DefaultFactory:
 
 
 class Field:
-    __slots__ = ("default", "default_factory", "name")
+    __slots__ = ("alias", "default", "default_factory", "exclude", "exclude_if", "name")
 
-    def __init__(self, default: Any, default_factory: Any, name: str | None) -> None:
+    def __init__(
+        self,
+        default: Any = NODEFAULT,
+        default_factory: Any = NODEFAULT,
+        name: str | None = None,
+        *,
+        alias: str | None = None,
+        exclude: bool | None = None,
+        exclude_if: Callable[[Any], bool] | None = None,
+    ) -> None:
+        if default is not NODEFAULT and default_factory is not NODEFAULT:
+            raise TypeError("cannot specify both default and default_factory")
         self.default = default
         self.default_factory = default_factory
         self.name = name
+        self.alias = alias
+        self.exclude = exclude
+        self.exclude_if = exclude_if
 
     def __repr__(self) -> str:
         return (
@@ -321,19 +316,19 @@ class _Builder:
 
     def collect_fields(self, kw_only: bool) -> None:
         namespace = self.namespace
-        for name, annotation in _namespace_annotations(namespace).items():
-            if type(name) is not str:
-                raise TypeError("__annotations__ keys must be strings")
+
+        for name, _ in _collect_field_annotations(namespace):
             if name in _FORBIDDEN_FIELD_NAMES:
                 raise TypeError(f"Cannot have a struct field named {name!r}")
-            if _is_class_var(annotation, namespace):
-                continue
+
             if name not in self.defaults:
                 self.slots.append(name)
+
             if kw_only:
                 self.keyword_only.add(name)
             else:
                 self.keyword_only.discard(name)
+
             value = namespace.pop(name, _MISSING)
             self.process_rename(name, value)
             self.defaults[name] = NODEFAULT if value is _MISSING else _check_default(name, value)

@@ -42,3 +42,18 @@ def _is_class_var(annotation: Any, namespace: dict[str, Any]) -> bool:
                 return typing_module.ClassVar is ClassVar
         return False
     return get_origin(annotation) is ClassVar
+
+
+def _collect_field_annotations(
+    namespace: dict[str, Any],
+) -> tuple[tuple[str, Any], ...]:
+    annotations = _namespace_annotations(namespace)
+
+    if not all(isinstance(name, str) for name in annotations):
+        raise TypeError("__annotations__ keys must be strings")
+
+    return tuple(
+        (name, annotation)
+        for name, annotation in annotations.items()
+        if not _is_class_var(annotation, namespace)
+    )

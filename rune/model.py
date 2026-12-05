@@ -29,18 +29,18 @@ class BaseModelMeta(type):
     _root: ClassVar[type]
 
     def __new__(
-        mcls,
+        cls,
         name: str,
         bases: tuple[type, ...],
         namespace: dict[str, Any],
         **struct_options: Any,
     ) -> Any:
         if namespace.pop("__rune_model_root__", False):
-            return mcls._create_root(name, bases, namespace)
+            return cls._create_root(name, bases, namespace)
 
         BaseModelMeta._validate_namespace(namespace)
-        bases = mcls._prepare_bases(bases)
-        original_order = mcls._prepare_namespace(bases, namespace)
+        bases = cls._prepare_bases(bases)
+        original_order = cls._prepare_namespace(bases, namespace)
         builder = _Builder(dict(namespace))
 
         for base in reversed(bases):
@@ -54,10 +54,9 @@ class BaseModelMeta(type):
             builder, struct_options
         )
         builder.construct_slots(weakref, dict_, wants_hash_cache)
-        cls = type.__new__(mcls, name, bases, builder.namespace)
-        mcls._finalize_class(
-            cls,
-            builder,
+        _cls = type.__new__(cls, name, bases, builder.namespace)
+        cls._finalize_class(
+            _cls,
             options,
             flags,
             fields,
@@ -65,14 +64,14 @@ class BaseModelMeta(type):
             encode_fields,
             positional,
         )
-        mcls._register_model_fields(
-            cls,
+        cls._register_model_fields(
+            _cls,
             fields,
             defaults,
             inherited_order,
             original_order,
         )
-        return cls
+        return _cls
 
     @staticmethod
     def _register_model_fields(
@@ -110,7 +109,6 @@ class BaseModelMeta(type):
     @staticmethod
     def _finalize_class(
         cls: type,
-        builder: _Builder,
         options: _Options,
         flags: dict[str, Any],
         fields: tuple[str, ...],
@@ -141,7 +139,8 @@ class BaseModelMeta(type):
 
     @staticmethod
     def _build_options(
-        builder: _Builder, struct_options: dict[str, Any]
+        builder: _Builder,
+        struct_options: dict[str, Any],
     ) -> tuple[Any, dict[Any, Any | Any], Any, bool, Any]:
         weakref = struct_options.pop("weakref", None)
         dict_ = struct_options.pop("dict", None)
@@ -232,11 +231,11 @@ class BaseModelMeta(type):
         )
         return original_order
 
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+    def __call__(cls, *args: Any, **kwargs: Any) -> Any:
         if _VALIDATING.get():
             return super().__call__(*args, **kwargs)
-        bound = self.__signature__.bind_partial(*args, **kwargs)
-        return self.model_validate(bound.arguments)
+        bound = cls.__signature__.bind_partial(*args, **kwargs)
+        return cls.model_validate(bound.arguments)
 
     @classmethod
     def _prepare_bases(

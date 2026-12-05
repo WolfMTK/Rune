@@ -10,7 +10,7 @@ from rune import json, to_builtins
 from rune._builder import _ModelLayoutBuilder
 from rune._fields import (
     _collect_field_definitions,
-    _namespace_annotations,
+    get_namespace_annotations,
 )
 from rune._sentinel import NODEFAULT
 from rune.exceptions import ValidationError
@@ -85,7 +85,7 @@ def _build_signature(cls: type) -> Signature:
     parameters = []
     model_fields = cls.__model_fields__
 
-    for name in cls.__struct_fields__:
+    for name in cls.__model_layout_fields__:
         info = model_fields[name]
         default = info.get_default()
 
@@ -178,6 +178,9 @@ class BaseModelMeta(type):
             _cls,
             field_infos,
             model_field_order,
+            fields,
+            encode_fields,
+            positional,
         )
         inherited_computed = [
             name for base in bases for name in getattr(base, "__model_computed_fields__", ())
@@ -241,8 +244,12 @@ class BaseModelMeta(type):
         cls: type,
         field_infos: Mapping[str, FieldInfo],
         field_order: tuple[str, ...],
+        layout_fields: tuple[str, ...],
+        layout_encode_fields: tuple[str, ...],
+        layout_positional: int,
     ) -> None:
         model_fields = {name: field_infos[name].copy() for name in field_order}
+
         metadata = {
             "__model_fields__": MappingProxyType(model_fields),
             "__model_aliases__": MappingProxyType(
@@ -258,6 +265,9 @@ class BaseModelMeta(type):
                     if info.exclude_if is not None
                 }
             ),
+            "__model_layout_fields__": layout_fields,
+            "__model_layout_encode_fields__": layout_encode_fields,
+            "__model_layout_positional__": layout_positional,
         }
 
         for key, value in metadata.items():
@@ -361,7 +371,7 @@ class BaseModelMeta(type):
         namespace["__rune_model_field_order__"] = tuple(field.name for field in fields)
         namespace["__annotations__"] = {
             name: annotation
-            for name, annotation in _namespace_annotations(namespace).items()
+            for name, annotation in get_namespace_annotations(namespace).items()
             if not name.startswith("_")
         }
 
@@ -379,13 +389,12 @@ class BaseModelMeta(type):
 
     @classmethod
     def _create_root(
-        mcls,
+        cls,
         name: str,
         bases: tuple[type, ...],
         namespace: dict[str, Any],
     ):
-        cls = type.__new__(mcls, name, bases, namespace)
-
+        _cls = type.__new__(cls, name, bases, namespace)
         metadata = {
             "__rune_options__": _Options(),
             "__rune_config__": _ROOT_CONFIG,
@@ -394,15 +403,18 @@ class BaseModelMeta(type):
             "__model_aliases__": MappingProxyType({}),
             "__model_field_exclude__": frozenset(),
             "__model_exclude_if__": MappingProxyType({}),
+            "__model_layout_fields__": (),
+            "__model_layout_encode_fields__": (),
+            "__model_layout_positional__": 0,
             "__model_computed_fields__": (),
         }
+
         for key, value in metadata.items():
-            type.__setattr__(cls, key, value)
+            type.__setattr__(_cls, key, value)
+        _struct_finalize(_cls, (), (), (), 0, _ROOT_CONFIG)
 
-        _struct_finalize(cls, (), (), (), 0, _ROOT_CONFIG)
-
-        mcls._root = cls
-        return cls
+        cls._root = _cls
+        return _cls
 
     @staticmethod
     def _validate_namespace(bases: tuple[type, ...], namespace: dict[str, Any]):
@@ -410,7 +422,7 @@ class BaseModelMeta(type):
             if attribute in namespace:
                 raise TypeError(f"BaseModel types cannot define {attribute}")
 
-        annotations = _namespace_annotations(namespace)
+        annotations = get_namespace_annotations(namespace)
         inherited_class_vars = {
             name
             for base in bases
@@ -463,7 +475,7 @@ class BaseModelMeta(type):
 
     @property
     def __match_args__(cls) -> tuple[str, ...]:
-        return cls.__struct_fields__[: cls.__dict__["__rune_positional__"]]
+        return cls.__model_layout_fields__[: cls.__model_layout_positional__]
 
     @property
     def __signature__(cls) -> Signature:

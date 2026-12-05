@@ -1,13 +1,14 @@
 from collections.abc import Mapping
 from typing import Any
 
+from rune._defaults import _DefaultFactory
 from rune._sentinel import NODEFAULT
 from rune.field import FieldInfo
 from rune.rune import _StructMixin
 from rune.struct import (
     Field as _StructField,
 )
-from rune.struct import _DefaultFactory, _Options
+from rune.struct import _Options
 
 _MODEL_FORBIDDEN_FIELD_NAMES = frozenset(
     {
@@ -71,16 +72,23 @@ class _ModelLayoutBuilder:
             if value is not None:
                 self.options.flags[name] = value
 
-        fields = base.__struct_fields__
-        encode_fields = base.__struct_encode_fields__
-        defaults = base.__struct_defaults__
-        positional = base.__dict__["__rune_positional__"]
-        first_default = len(fields) - len(defaults)
+        fields = base.__dict__.get("__model_layout_fields__")
+        encode_fields = base.__dict__.get("__model_layout_encode_fields__")
+        positional = base.__dict__.get("__model_layout_positional__")
+
+        if fields is None or encode_fields is None or positional is None:
+            raise TypeError(
+                "BaseModel cannot inherit from a Struct type without model layout metadata"
+            )
+
+        field_infos = base.__dict__.get("__model_fields__")
+
+        if field_infos is None:
+            raise TypeError("BaseModel base class has no model field metadata")
 
         for index, (name, encode_name) in enumerate(zip(fields, encode_fields, strict=True)):
-            default = defaults[index - first_default] if index >= first_default else NODEFAULT
-
-            self.defaults[name] = default
+            info = field_infos[name]
+            self.defaults[name] = _get_layout_default(info)
 
             if index >= positional:
                 self.keyword_only.add(name)

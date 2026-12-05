@@ -11,7 +11,7 @@ class FieldDefinition(NamedTuple):
     has_default: bool
 
 
-def _namespace_annotations(namespace: dict[str, Any]) -> dict[str, Any]:
+def get_namespace_annotations(namespace: dict[str, Any]) -> dict[str, Any]:
     annotations = namespace.get("__annotations__")
 
     if annotations is not None:
@@ -80,7 +80,7 @@ def _collect_field_definitions(
     include_private: bool = True,
     exclude_descriptors: bool = False,
 ) -> tuple[FieldDefinition, ...]:
-    annotations = _namespace_annotations(namespace)
+    annotations = get_namespace_annotations(namespace)
 
     if not all(isinstance(name, str) for name in annotations):
         raise TypeError("__annotations__ keys must be strings")

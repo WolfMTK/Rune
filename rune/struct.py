@@ -13,6 +13,7 @@ from typing import (
     overload,
 )
 
+from rune._defaults import _DefaultFactory
 from rune._fields import _collect_field_definitions
 from rune._sentinel import NODEFAULT
 from rune.rune import (
@@ -55,16 +56,6 @@ _FLAG_OPTIONS = (
 )
 _FLAG_DEFAULTS = {name: name in ("eq", "gc") for name in _FLAG_OPTIONS}
 _INVALID_RENAMED_CHARACTERS = frozenset(chr(code) for code in range(0x20)) | {"\\", '"'}
-
-
-class _DefaultFactory:
-    __slots__ = ("factory",)
-
-    def __init__(self, factory: Callable[[], Any]) -> None:
-        self.factory = factory
-
-    def __repr__(self) -> str:
-        return f"Factory({self.factory!r})"
 
 
 class Field:

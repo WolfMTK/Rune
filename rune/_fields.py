@@ -42,10 +42,20 @@ def _is_class_var(annotation: Any, namespace: dict[str, Any]) -> bool:
     if annotation is ClassVar:
         return True
 
+    module_namespace = _module_namespace(namespace)
+
     if isinstance(annotation, str):
         annotation = annotation.strip()
 
-        for prefix in ("ClassVar", "typing.ClassVar"):
+        for prefix, owner, attribute in (
+            ("ClassVar", module_namespace, "ClassVar"),
+            ("typing.ClassVar", module_namespace.get("typing"), "ClassVar"),
+            (
+                "typing_extensions.ClassVar",
+                module_namespace.get("typing_extensions"),
+                "ClassVar",
+            ),
+        ):
             if not annotation.startswith(prefix):
                 continue
 
@@ -54,16 +64,13 @@ def _is_class_var(annotation: Any, namespace: dict[str, Any]) -> bool:
             if suffix not in ("", "["):
                 continue
 
-            module_namespace = _module_namespace(namespace)
-
-            if module_namespace is None:
+            if owner is None:
                 return False
 
-            if prefix == "ClassVar":
-                return module_namespace.get("ClassVar") is ClassVar
+            if isinstance(owner, dict):
+                return owner.get(attribute) is ClassVar
 
-            typing_module = module_namespace.get("typing")
-            return typing_module is not None and typing_module.ClassVar is ClassVar
+            return getattr(owner, attribute) is ClassVar
 
         return False
 

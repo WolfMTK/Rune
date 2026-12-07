@@ -9,6 +9,7 @@ from typing import Any, ClassVar, Self, cast, get_origin
 from rune import json, to_builtins
 from rune._builder import _ModelLayoutBuilder
 from rune._fields import (
+    FieldDefinition,
     _collect_field_definitions,
     get_namespace_annotations,
 )
@@ -111,13 +112,6 @@ class _ClassOptions:
     options: _Options
     hash_cache: bool
     weakref: Any
-
-
-@dataclass(slots=True)
-class _ModelField:
-    name: str
-    info: FieldInfo
-    kw_only: bool = False
 
 
 class BaseModelMeta(type):
@@ -360,22 +354,24 @@ class BaseModelMeta(type):
         namespace: dict[str, Any],
     ) -> tuple[str, ...]:
         namespace["model_config"] = _merge_model_config(bases, namespace)
+        definitions = _collect_field_definitions(
+            namespace,
+            include_private=False,
+            exclude_descriptors=True,
+        )
+        field_infos = _collect_model_fields(bases, definitions)
 
-        annotations = _model_field_annotations(namespace)
-        fields = _collect_model_fields(bases, namespace)
+        for name in field_infos:
+            namespace.pop(name, None)
 
-        for field in fields:
-            namespace.pop(field.name, None)
-
-        namespace["__rune_model_field_infos__"] = {field.name: field.info for field in fields}
-        namespace["__rune_model_field_order__"] = tuple(field.name for field in fields)
+        namespace["__rune_model_field_infos__"] = field_infos
+        namespace["__rune_model_field_order__"] = tuple(field_infos)
         namespace["__annotations__"] = {
             name: annotation
             for name, annotation in get_namespace_annotations(namespace).items()
             if not name.startswith("_")
         }
-
-        return tuple(name for name, _ in annotations)
+        return tuple(definition.name for definition in definitions)
 
     @classmethod
     def _prepare_bases(
@@ -759,64 +755,60 @@ def _normalize_field_filter(
 
 def _collect_model_fields(
     bases: tuple[type, ...],
-    namespace: dict[str, Any],
-) -> tuple[_ModelField, ...]:
-    fields = {}
+    definitions: tuple[FieldDefinition, ...],
+) -> dict[str, FieldInfo]:
+    fields: dict[str, FieldInfo] = {}
 
     for base in reversed(bases):
-        inherited = getattr(base, "__model_fields__", {})
+        inherited = base.__dict__.get("__model_fields__", {})
 
         for name, info in inherited.items():
-            fields[name] = _ModelField(
-                name=name,
-                info=info.copy(),
-            )
-
-    definitions = _collect_field_definitions(
-        namespace,
-        include_private=False,
-        exclude_descriptors=True,
-    )
+            fields[name] = info.copy()
 
     for definition in definitions:
         name = definition.name
-        info = FieldInfo.from_annotation(definition.annotation)
-        inherited = fields.get(name)
-
-        if inherited is not None:
-            info = inherited.info.copy().merge(info)
-
+        declared = FieldInfo.from_annotation(definition.annotation)
         assigned = definition.default if definition.has_default else NODEFAULT
 
         if isinstance(assigned, FieldInfo):
-            info = info.merge(assigned)
+            declared = FieldInfo._construct(
+                [declared, assigned],
+                annotation=declared.annotation,
+            )
         elif isinstance(assigned, _StructField):
-            if assigned.default is not NODEFAULT:
-                info.default, info.default_factory = assigned.default, NODEFAULT
-            elif assigned.default_factory is not NODEFAULT:
-                info.default, info.default_factory = NODEFAULT, assigned.default_factory
-
-            if assigned.alias is not None:
-                info.alias = assigned.alias
-                info._attributes_set |= {"alias"}
-
-            if assigned.exclude is not None:
-                info.exclude = assigned.exclude
-                info._attributes_set |= {"exclude"}
-
-            if assigned.exclude_if is not None:
-                info.exclude_if = assigned.exclude_if
-                info._attributes_set |= {"exclude_if"}
+            struct_info = FieldInfo(
+                default=assigned.default,
+                default_factory=assigned.default_factory,
+                alias=assigned.alias,
+                exclude=assigned.exclude,
+                exclude_if=assigned.exclude_if,
+            )
+            declared = FieldInfo._construct(
+                [declared, struct_info],
+                annotation=declared.annotation,
+            )
         elif assigned is not NODEFAULT:
-            if info.default is not NODEFAULT or info.default_factory is not NODEFAULT:
+            if declared.default is not NODEFAULT or declared.default_factory is not NODEFAULT:
                 raise TypeError(f"Field {name!r} has multiple default definitions")
 
-            info.default = assigned
-            info._attributes_set |= {"default"}
+            declared = FieldInfo._construct(
+                [declared, FieldInfo(default=assigned)],
+                annotation=declared.annotation,
+            )
 
-        if info.default is not NODEFAULT and info.default_factory is not NODEFAULT:
+        if declared.default is not NODEFAULT and declared.default_factory is not NODEFAULT:
             raise TypeError(f"Field {name!r} cannot define both default and default_factory")
 
-        fields[name] = _ModelField(name=name, info=info)
+        inherited = fields.get(name)
 
-    return tuple(fields.values())
+        if inherited is not None:
+            info = FieldInfo._construct(
+                [inherited, declared],
+                annotation=declared.annotation,
+            )
+        else:
+            info = declared
+
+        fields[name] = info
+
+    return fields

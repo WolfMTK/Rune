@@ -80,7 +80,11 @@ class FieldInfo:
                 ("exclude_if", exclude_if),
                 ("repr", repr),
             )
-            if value is not NODEFAULT and value is not None
+            if (
+                value is not NODEFAULT
+                if name in {"default", "default_factory"}
+                else value is not None
+            )
         )
 
     def __repr__(self) -> str:
@@ -105,31 +109,59 @@ class FieldInfo:
         annotation: Any,
         default: Any = NODEFAULT,
     ) -> Self:
-        metadata = []
+        metadata: list[Any] = []
 
         while get_origin(annotation) is Annotated:
             args = get_args(annotation)
             annotation = args[0]
             metadata.extend(args[1:])
 
-        result = cls(annotation=annotation)
-
-        for item in metadata:
-            if isinstance(item, cls):
-                result = result.merge(item)
-            else:
-                result.metadata += (item,)
-
         if isinstance(default, cls):
-            result = result.merge(default)
+            metadata.append(default)
         elif default is not NODEFAULT:
-            if result.default is not NODEFAULT or result.default_factory is not NODEFAULT:
+            if any(
+                isinstance(item, cls)
+                and ("default" in item._attributes_set or "default_factory" in item._attributes_set)
+                for item in metadata
+            ):
                 raise TypeError(
                     "Field default is specified both in Annotated metadata and as a class attribute"
                 )
-            result.default = default
-            result._attributes_set = result._attributes_set | {"default"}
+            metadata.append(cls(default=default))
 
+        return cls._construct(metadata, annotation=annotation)
+
+    @classmethod
+    def _construct(
+        cls,
+        metadata: list[Any],
+        **attr_overrides: Any,
+    ) -> Self:
+        merged_metadata = []
+        merged_attributes = {}
+
+        for item in metadata:
+            if isinstance(item, cls):
+                attributes = item._attributes_set
+
+                if "default" in attributes:
+                    merged_attributes.pop("default_factory", None)
+                elif "default_factory" in attributes:
+                    merged_attributes.pop("default", None)
+
+                merged_attributes.update((name, getattr(item, name)) for name in attributes)
+                merged_metadata.extend(item.metadata)
+            else:
+                merged_metadata.append(item)
+
+        if "default" in attr_overrides:
+            merged_attributes.pop("default_factory", None)
+        elif "default_factory" in attr_overrides:
+            merged_attributes.pop("default", None)
+
+        merged_attributes.update(attr_overrides)
+        result = cls(**merged_attributes)
+        result.metadata = tuple(merged_metadata)
         return result
 
     @property
@@ -144,20 +176,6 @@ class FieldInfo:
             return self.default_factory() if call_factory else NODEFAULT
 
         return NODEFAULT
-
-    def merge(self, other: Self) -> Self:
-        result = self.copy()
-
-        for name in other._attributes_set:
-            setattr(result, name, getattr(other, name))
-
-        result.metadata += other.metadata
-        result._attributes_set = result._attributes_set | other._attributes_set
-
-        if result.default is not NODEFAULT and result.default_factory is not NODEFAULT:
-            raise TypeError("Cannot specify both default and default_factory")
-
-        return result
 
     def copy(self) -> Self:
         result = type(self)(

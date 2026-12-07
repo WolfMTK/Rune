@@ -388,3 +388,20 @@ class TestModel:
             something: ClassVar = 1
 
         assert NewModel.something == 2
+
+
+def test_inherited_class_vars(create_module):
+    @create_module
+    def module():
+
+        from rune import BaseModel
+
+        class Base(BaseModel):
+            CONST1: "typing.ClassVar[str]" = "a"  # noqa
+            CONST2: "ClassVar[str]" = "b"
+
+    class Child(module.Base):
+        pass
+
+    assert Child.CONST1 == "a"
+    assert Child.CONST2 == "b"

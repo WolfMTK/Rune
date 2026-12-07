@@ -78,6 +78,7 @@ def _model_field_annotations(
             namespace,
             include_private=False,
             exclude_descriptors=True,
+            allow_unresolved_classvar=True,
         )
     )
 
@@ -358,6 +359,7 @@ class BaseModelMeta(type):
             namespace,
             include_private=False,
             exclude_descriptors=True,
+            allow_unresolved_classvar=True,
         )
         field_infos = _collect_model_fields(bases, definitions)
 

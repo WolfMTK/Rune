@@ -38,43 +38,48 @@ def _module_namespace(namespace: dict[str, Any]) -> dict[str, Any] | None:
     return None if module is None else vars(module)
 
 
-def _is_class_var(annotation: Any, namespace: dict[str, Any]) -> bool:
-    if annotation is ClassVar:
+def _is_class_var(
+    annotation: Any,
+    namespace: dict[str, Any],
+    *,
+    # TODO: Remove after switching from Struct to BaseModel
+    allow_unresolved: bool = False,
+) -> bool:
+    if annotation is ClassVar or get_origin(annotation) is ClassVar:
         return True
 
-    module_namespace = _module_namespace(namespace)
-
-    if isinstance(annotation, str):
-        annotation = annotation.strip()
-
-        for prefix, owner, attribute in (
-            ("ClassVar", module_namespace, "ClassVar"),
-            ("typing.ClassVar", module_namespace.get("typing"), "ClassVar"),
-            (
-                "typing_extensions.ClassVar",
-                module_namespace.get("typing_extensions"),
-                "ClassVar",
-            ),
-        ):
-            if not annotation.startswith(prefix):
-                continue
-
-            suffix = annotation[len(prefix) : len(prefix) + 1]
-
-            if suffix not in ("", "["):
-                continue
-
-            if owner is None:
-                return False
-
-            if isinstance(owner, dict):
-                return owner.get(attribute) is ClassVar
-
-            return getattr(owner, attribute) is ClassVar
-
+    if not isinstance(annotation, str):
         return False
 
-    return get_origin(annotation) is ClassVar
+    annotation = annotation.strip()
+    module_namespace = _module_namespace(namespace) or {}
+
+    prefixes = (
+        ("typing_extensions.ClassVar", "typing_extensions"),
+        ("typing.ClassVar", "typing"),
+        ("ClassVar", None),
+    )
+
+    for prefix, root_name in prefixes:
+        if not annotation.startswith(prefix):
+            continue
+
+        suffix = annotation[len(prefix) :].lstrip()
+        if suffix and not suffix.startswith("["):
+            continue
+
+        if root_name is None:
+            value = namespace.get("ClassVar", module_namespace.get("ClassVar"))
+            return value is ClassVar or (value is None and allow_unresolved)
+
+        root = namespace.get(root_name, module_namespace.get(root_name))
+
+        if root is None:
+            return allow_unresolved
+
+        return root.ClassVar is ClassVar
+
+    return False
 
 
 def _is_field_descriptor(value: Any) -> bool:
@@ -86,6 +91,7 @@ def _collect_field_definitions(
     *,
     include_private: bool = True,
     exclude_descriptors: bool = False,
+    allow_unresolved_classvar: bool = False,
 ) -> tuple[FieldDefinition, ...]:
     annotations = get_namespace_annotations(namespace)
 
@@ -98,7 +104,11 @@ def _collect_field_definitions(
         if not include_private and name.startswith("_"):
             continue
 
-        if _is_class_var(annotation, namespace):
+        if _is_class_var(
+            annotation,
+            namespace,
+            allow_unresolved=allow_unresolved_classvar,
+        ):
             continue
 
         has_default = name in namespace

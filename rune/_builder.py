@@ -1,23 +1,26 @@
-from annotationlib import get_annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Annotated, Any, ClassVar, get_args, get_origin, get_type_hints
 
-from rune.rune import _struct_finalize, _StructMixin
+try:
+    from annotationlib import get_annotations
+except ImportError:
+    from inspect import get_annotations
 
 from rune._defaults import _DefaultFactory
 from rune._fields import _collect_field_definitions, get_namespace_annotations
 from rune._sentinel import NODEFAULT
 from rune.fields import FieldInfo, _collect_model_fields, _is_computed_field
-from rune.struct import (
-    Field as _StructField,
-)
+from rune.rune import _struct_finalize, _StructMixin
 from rune.struct import (
     _ROOT_CONFIG,
     StructConfig,
     _Options,
     _resolve_tag,
+)
+from rune.struct import (
+    Field as _StructField,
 )
 
 _MODEL_FORBIDDEN_FIELD_NAMES = frozenset(
@@ -182,6 +185,7 @@ class _ModelClassBuilder:
             exclude_descriptors=True,
             allow_unresolved_classvar=True,
         )
+        self._validate_field_annotations(definitions)
         field_infos = _collect_model_fields(self.bases, definitions)
 
         for name in field_infos:
@@ -440,6 +444,26 @@ class _ModelClassBuilder:
 
     def _is_private_attr(self, value: Any) -> bool:
         return hasattr(value, "default") and hasattr(value, "default_factory")
+
+    def _validate_field_annotations(self, definitions: tuple[Any, ...]) -> None:
+        for definition in definitions:
+            annotation = definition.annotation
+
+            if (
+                definition.has_default
+                and isinstance(definition.default, FieldInfo)
+                and annotation is definition.default
+            ):
+                raise TypeError(f"Field {definition.name!r} shadows its type annotation")
+
+            while get_origin(annotation) is Annotated:
+                annotation = get_args(annotation)[0]
+
+            if isinstance(annotation, type) and annotation.__name__ == definition.name:
+                raise TypeError(f"Field {definition.name!r} shadows its type annotation")
+
+            if isinstance(annotation, str) and annotation.strip() == definition.name:
+                raise TypeError(f"Field {definition.name!r} shadows its type annotation")
 
 
 class _ModelLayoutBuilder:

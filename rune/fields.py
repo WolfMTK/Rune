@@ -1,6 +1,7 @@
 from collections.abc import Mapping
 from inspect import Parameter, Signature
-from typing import Annotated, Any, Self, cast, get_args, get_origin
+from types import UnionType
+from typing import Annotated, Any, Self, Union, cast, get_args, get_origin
 
 from rune._fields import (
     FieldDefinition,
@@ -78,7 +79,7 @@ class FieldInfo:
         self.default_factory = default_factory
         self.default = default
         self.annotation = annotation
-        self.metadata: tuple[Any, ...] = ()
+        self.metadata: list[Any] = []
         self._attributes_set = frozenset(
             name
             for name, value in (
@@ -102,20 +103,25 @@ class FieldInfo:
         )
 
     def __repr__(self) -> str:
-        annotation = getattr(self.annotation, "__name__", None) or repr(self.annotation)
-        parts = [f"annotation={annotation}"]
-        if self.is_required:
-            parts.append("required=True")
-        else:
-            parts.append("required=False")
-            if self.default is not NODEFAULT:
-                parts.append(f"default={self.default!r}")
-            elif self.default_factory is not NODEFAULT:
-                factory = getattr(self.default_factory, "__name__", None) or repr(
-                    self.default_factory
-                )
-                parts.append(f"default_factory={factory}")
+        parts = [
+            f"annotation={self._format_annotation()}",
+            f"required={self.is_required}",
+        ]
+
+        if self.default is not NODEFAULT:
+            parts.append(f"default={self.default!r}")
+        elif self.default_factory is not NODEFAULT:
+            factory = getattr(self.default_factory, "__name__", None)
+            parts.append(f"default_factory={factory or repr(self.default_factory)}")
+
         return f"FieldInfo({', '.join(parts)})"
+
+    @classmethod
+    def from_field(cls, default: Any = NODEFAULT, **kwargs: Any) -> Self:
+        if "annotation" in kwargs:
+            raise TypeError('"annotation" is not permitted as a Field keyword argument')
+
+        return cls(default=default, **kwargs)
 
     @classmethod
     def from_annotation(
@@ -175,7 +181,7 @@ class FieldInfo:
 
         merged_attributes.update(attr_overrides)
         result = cls(**merged_attributes)
-        result.metadata = tuple(merged_metadata)
+        result.metadata = merged_metadata
         return result
 
     @property
@@ -206,28 +212,30 @@ class FieldInfo:
             exclude_if=self.exclude_if,
             repr=self.repr,
         )
-        result.metadata = self.metadata
+        result.metadata = list(self.metadata)
         result._attributes_set = self._attributes_set
         return cast(Self, result)
+
+    def _format_annotation(self) -> str:
+        annotation = self.annotation
+        origin = get_origin(annotation)
+
+        if origin in (Union, UnionType):
+            arguments = ", ".join(
+                getattr(arg, "__name__", repr(arg)) for arg in get_args(annotation)
+            )
+            return f"Union[{arguments}]"
+
+        return getattr(annotation, "__name__", repr(annotation))
 
 
 class Field(FieldInfo):
     __slots__ = ()
 
-    def __init__(
-        self,
+    def __new__(
+        cls,
         default: Any = NODEFAULT,
         *,
-        default_factory: Any = NODEFAULT,
-        alias: str | None = None,
-        validation_alias: Any = None,
-        serialization_alias: str | None = None,
-        title: str | None = None,
-        description: str | None = None,
-        examples: tuple[Any, ...] | list[Any] | None = None,
-        exclude: bool | None = None,
-        exclude_if: Any = None,
-        repr: bool = True,
         gt: int | float | None = None,
         ge: int | float | None = None,
         lt: int | float | None = None,
@@ -236,21 +244,8 @@ class Field(FieldInfo):
         min_length: int | None = None,
         max_length: int | None = None,
         pattern: str | None = None,
-    ) -> None:
-        super().__init__(
-            default=default,
-            default_factory=default_factory,
-            alias=alias,
-            validation_alias=validation_alias,
-            serialization_alias=serialization_alias,
-            title=title,
-            description=description,
-            examples=examples,
-            exclude=exclude,
-            exclude_if=exclude_if,
-            repr=repr,
-        )
-
+        **kwargs: Any,
+    ) -> FieldInfo:
         constraints = {
             "gt": gt,
             "ge": ge,
@@ -262,8 +257,12 @@ class Field(FieldInfo):
             "pattern": pattern,
         }
 
+        field_info = FieldInfo.from_field(default, **kwargs)
+
         if any(value is not None for value in constraints.values()):
-            self.metadata = (Meta(**constraints),)
+            field_info.metadata.append(Meta(**constraints))
+
+        return field_info
 
 
 def _collect_model_fields(

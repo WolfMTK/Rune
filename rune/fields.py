@@ -1,6 +1,20 @@
+from collections.abc import Mapping
+from inspect import Parameter, Signature
 from typing import Annotated, Any, Self, cast, get_args, get_origin
 
+from rune._fields import (
+    FieldDefinition,
+)
 from rune._sentinel import NODEFAULT
+from rune.meta import Meta
+from rune.struct import (
+    Field as _StructField,
+)
+
+__all__ = (
+    "Field",
+    "FieldInfo",
+)
 
 
 class FieldInfo:
@@ -38,7 +52,7 @@ class FieldInfo:
         repr: bool = True,
     ) -> None:
         if default is not NODEFAULT and default_factory is not NODEFAULT:
-            raise TypeError("Cannot set both `default` and `default_factory`")
+            raise TypeError("cannot specify both default and default_factory")
 
         if default_factory is not NODEFAULT and not callable(default_factory):
             raise TypeError("default_factory must be callable")
@@ -195,3 +209,176 @@ class FieldInfo:
         result.metadata = self.metadata
         result._attributes_set = self._attributes_set
         return cast(Self, result)
+
+
+class Field(FieldInfo):
+    __slots__ = ()
+
+    def __init__(
+        self,
+        default: Any = NODEFAULT,
+        *,
+        default_factory: Any = NODEFAULT,
+        alias: str | None = None,
+        validation_alias: Any = None,
+        serialization_alias: str | None = None,
+        title: str | None = None,
+        description: str | None = None,
+        examples: tuple[Any, ...] | list[Any] | None = None,
+        exclude: bool | None = None,
+        exclude_if: Any = None,
+        repr: bool = True,
+        gt: int | float | None = None,
+        ge: int | float | None = None,
+        lt: int | float | None = None,
+        le: int | float | None = None,
+        multiple_of: int | float | None = None,
+        min_length: int | None = None,
+        max_length: int | None = None,
+        pattern: str | None = None,
+    ) -> None:
+        super().__init__(
+            default=default,
+            default_factory=default_factory,
+            alias=alias,
+            validation_alias=validation_alias,
+            serialization_alias=serialization_alias,
+            title=title,
+            description=description,
+            examples=examples,
+            exclude=exclude,
+            exclude_if=exclude_if,
+            repr=repr,
+        )
+
+        constraints = {
+            "gt": gt,
+            "ge": ge,
+            "lt": lt,
+            "le": le,
+            "multiple_of": multiple_of,
+            "min_length": min_length,
+            "max_length": max_length,
+            "pattern": pattern,
+        }
+
+        if any(value is not None for value in constraints.values()):
+            self.metadata = (Meta(**constraints),)
+
+
+def _collect_model_fields(
+    bases: tuple[type, ...],
+    definitions: tuple[FieldDefinition, ...],
+) -> dict[str, FieldInfo]:
+    fields: dict[str, FieldInfo] = {}
+
+    for base in reversed(bases):
+        inherited = base.__dict__.get("__model_fields__", {})
+
+        for name, info in inherited.items():
+            fields[name] = info.copy()
+
+    for definition in definitions:
+        name = definition.name
+        declared = FieldInfo.from_annotation(definition.annotation)
+        assigned = definition.default if definition.has_default else NODEFAULT
+
+        if isinstance(assigned, FieldInfo):
+            declared = FieldInfo._construct(
+                [declared, assigned],
+                annotation=declared.annotation,
+            )
+        elif isinstance(assigned, _StructField):
+            struct_info = FieldInfo(
+                default=assigned.default,
+                default_factory=assigned.default_factory,
+                alias=assigned.alias,
+                exclude=assigned.exclude,
+                exclude_if=assigned.exclude_if,
+            )
+            declared = FieldInfo._construct(
+                [declared, struct_info],
+                annotation=declared.annotation,
+            )
+        elif assigned is not NODEFAULT:
+            if declared.default is not NODEFAULT or declared.default_factory is not NODEFAULT:
+                raise TypeError(f"Field {name!r} has multiple default definitions")
+
+            declared = FieldInfo._construct(
+                [declared, FieldInfo(default=assigned)],
+                annotation=declared.annotation,
+            )
+
+        if declared.default is not NODEFAULT and declared.default_factory is not NODEFAULT:
+            raise TypeError(f"Field {name!r} cannot define both default and default_factory")
+
+        inherited = fields.get(name)
+
+        if inherited is not None:
+            info = FieldInfo._construct(
+                [inherited, declared],
+                annotation=declared.annotation,
+            )
+        else:
+            info = declared
+
+        fields[name] = info
+
+    return fields
+
+
+def _build_signature(cls: type) -> Signature:
+    parameters = []
+    model_fields = cls.__model_fields__
+
+    for name in cls.__model_layout_fields__:
+        info = model_fields[name]
+        default = info.get_default()
+
+        if default is NODEFAULT:
+            default = Parameter.empty
+
+        parameters.append(
+            Parameter(
+                name,
+                Parameter.POSITIONAL_OR_KEYWORD,
+                default=default,
+                annotation=info.annotation,
+            )
+        )
+
+    return Signature(parameters)
+
+
+def _normalize_field_filter(
+    value: Any,
+    fields: tuple[str, ...],
+) -> set[str] | None:
+    if value is None:
+        return None
+
+    if value is True:
+        return set(fields)
+
+    if value is False:
+        return set()
+
+    if isinstance(value, Mapping):
+        return {name for name, enabled in value.items() if enabled is True and name in fields}
+
+    try:
+        result = set(value)
+    except TypeError:
+        raise TypeError("include/exclude must be a set, frozenset, or mapping") from None
+
+    unknown = result - set(fields)
+
+    if unknown:
+        raise ValueError(f"Unknown field(s): {', '.join(map(str, unknown))}")
+
+    return result
+
+
+def _is_computed_field(value: Any) -> bool:
+    info = getattr(value, "decorator_info", None)
+    return info is not None and type(info).__name__ == "ComputedFieldInfo"

@@ -1,14 +1,24 @@
+from annotationlib import get_annotations
 from collections.abc import Mapping
-from typing import Any
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Annotated, Any, ClassVar, get_args, get_origin, get_type_hints
+
+from rune.rune import _struct_finalize, _StructMixin
 
 from rune._defaults import _DefaultFactory
+from rune._fields import _collect_field_definitions, get_namespace_annotations
 from rune._sentinel import NODEFAULT
-from rune.field import FieldInfo
-from rune.rune import _StructMixin
+from rune.fields import FieldInfo, _collect_model_fields, _is_computed_field
 from rune.struct import (
     Field as _StructField,
 )
-from rune.struct import _Options
+from rune.struct import (
+    _ROOT_CONFIG,
+    StructConfig,
+    _Options,
+    _resolve_tag,
+)
 
 _MODEL_FORBIDDEN_FIELD_NAMES = frozenset(
     {
@@ -20,6 +30,416 @@ _MODEL_FORBIDDEN_FIELD_NAMES = frozenset(
 _MISSING = object()
 _MODEL_EMPTY_DEFAULT_TYPES = (dict, list, set, bytearray)
 _MODEL_INVALID_RENAMED_CHARACTERS = frozenset(chr(code) for code in range(0x20)) | {"\\", '"'}
+_DEFAULT_MODEL_CONFIG: dict[str, Any] = {
+    "strict": False,
+    "from_attributes": False,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _ClassOptions:
+    dict_: Any
+    flags: dict[str, Any]
+    options: _Options
+    hash_cache: bool
+    weakref: Any
+
+
+class _ModelClassBuilder:
+    def __init__(
+        self,
+        metaclass: type,
+        name: str,
+        bases: tuple[type, ...],
+        namespace: dict[str, Any],
+        struct_options: dict[str, Any],
+    ) -> None:
+        self.metaclass = metaclass
+        self.name = name
+        self.bases = bases
+        self.namespace = namespace
+        self.struct_options = struct_options
+        self.private_annotations: dict[str, Any] = {}
+        self.field_infos: dict[str, FieldInfo] = {}
+        self.field_order: tuple[str, ...] = ()
+        self.layout: _ModelLayoutBuilder | None = None
+        self.built: _ClassOptions | None = None
+        self.fields: tuple[str, ...] = ()
+        self.defaults: tuple[Any, ...] = ()
+        self.encode_fields: tuple[str, ...] = ()
+        self.positional = 0
+        self.model_cls: type | None = None
+
+    def build(self) -> type:
+        if self.namespace.pop("__rune_model_root__", False):
+            return self.create_root()
+
+        self.validate_namespace()
+        self.private_annotations = get_namespace_annotations(self.namespace).copy()
+        self.bases = self.prepare_bases()
+        original_order = self.prepare_namespace()
+        self.field_infos = self.namespace["__rune_model_field_infos__"]
+        self.field_order = self.namespace["__rune_model_field_order__"]
+        self.build_layout(original_order)
+        self.built = self.build_options()
+        self.layout.construct_slots(
+            self.built.weakref,
+            self.built.dict_,
+            self.built.hash_cache,
+        )
+        self.model_cls = type.__new__(
+            self.metaclass,
+            self.name,
+            self.bases,
+            self.layout.namespace,
+            **self.struct_options,
+        )
+        self.finalize_class()
+        self.register_model_fields()
+        self.register_private_attributes()
+        self.register_computed_fields()
+        return self.model_cls
+
+    def create_root(self) -> type:
+        model_cls = type.__new__(
+            self.metaclass,
+            self.name,
+            self.bases,
+            self.namespace,
+        )
+        metadata = {
+            "__rune_options__": _Options(),
+            "__rune_config__": _ROOT_CONFIG,
+            "__rune_positional__": 0,
+            "__model_fields__": MappingProxyType({}),
+            "__model_aliases__": MappingProxyType({}),
+            "__model_field_exclude__": frozenset(),
+            "__model_exclude_if__": MappingProxyType({}),
+            "__model_layout_fields__": (),
+            "__model_layout_encode_fields__": (),
+            "__model_layout_positional__": 0,
+            "__model_computed_fields__": (),
+            "__model_private_attributes__": MappingProxyType({}),
+        }
+
+        for key, value in metadata.items():
+            type.__setattr__(model_cls, key, value)
+
+        _struct_finalize(model_cls, (), (), (), 0, _ROOT_CONFIG)
+        self.metaclass._root = model_cls
+        return model_cls
+
+    def validate_namespace(self) -> None:
+        for attribute in ("__init__", "__new__", "__slots__"):
+            if attribute in self.namespace:
+                raise TypeError(f"BaseModel types cannot define {attribute}")
+
+        annotations = get_namespace_annotations(self.namespace)
+        inherited_class_vars = {
+            name
+            for base in self.bases
+            for name, annotation in getattr(base, "__annotations__", {}).items()
+            if self._looks_like_class_var(annotation)
+        }
+
+        for name, value in self.namespace.items():
+            if (
+                name in annotations
+                or name in inherited_class_vars
+                or name.startswith("_")
+                or name == "model_config"
+            ):
+                continue
+
+            if isinstance(value, (_StructField, FieldInfo)):
+                raise TypeError(f"Field {name!r} requires a type annotation")
+
+            if callable(value) or hasattr(value, "__get__"):
+                continue
+
+            raise TypeError(
+                f"A non-annotated attribute was detected: `{name} = {value!r}`. "
+                "All model fields require a type annotation; "
+                f"if `{name}` is not meant to be a field, you may be able to resolve "
+                "this error by annotating it as a `ClassVar` or updating "
+                "`model_config['ignored_types']`."
+            )
+
+    def prepare_bases(self) -> tuple[type, ...]:
+        if any("__rune_struct__" in base.__dict__ for base in self.bases):
+            return self.bases
+
+        return (
+            *(base for base in self.bases if base is not object),
+            self.metaclass._root,
+        )
+
+    def prepare_namespace(self) -> tuple[str, ...]:
+        self.namespace["model_config"] = self._merge_config()
+        definitions = _collect_field_definitions(
+            self.namespace,
+            include_private=False,
+            exclude_descriptors=True,
+            allow_unresolved_classvar=True,
+        )
+        field_infos = _collect_model_fields(self.bases, definitions)
+
+        for name in field_infos:
+            self.namespace.pop(name, None)
+
+        self.namespace["__rune_model_field_infos__"] = field_infos
+        self.namespace["__rune_model_field_order__"] = tuple(field_infos)
+        self.namespace["__annotations__"] = {
+            name: annotation
+            for name, annotation in get_namespace_annotations(self.namespace).items()
+            if not name.startswith("_")
+        }
+
+        return tuple(definition.name for definition in definitions)
+
+    def build_layout(self, original_order: tuple[str, ...]) -> None:
+        self.layout = _ModelLayoutBuilder(dict(self.namespace))
+
+        for base in reversed(self.bases):
+            self.layout.collect_base(base)
+
+        layout_order = tuple(
+            sorted(
+                original_order,
+                key=lambda field: not self.field_infos[field].is_required,
+            )
+        )
+        self.layout.collect_fields(
+            field_infos=self.field_infos,
+            field_order=layout_order,
+            kw_only=bool(self.struct_options.pop("kw_only", False)),
+        )
+        self.fields, self.defaults, self.positional = self.layout.construct_fields()
+        self.encode_fields = self.layout.construct_encode_fields(self.fields)
+
+    def build_options(self) -> _ClassOptions:
+        weakref = self.struct_options.pop("weakref", None)
+        dict_ = self.struct_options.pop("dict", None)
+        cache_hash = self.struct_options.pop("cache_hash", None)
+        options = self.layout.options
+
+        for key in ("tag", "tag_field", "rename"):
+            if key in self.struct_options:
+                setattr(options, key, self.struct_options.pop(key))
+
+        for key in tuple(self.struct_options):
+            if key in options.flags:
+                value = self.struct_options.pop(key)
+
+                if value is not None:
+                    options.flags[key] = bool(value)
+
+        flags = {
+            key: getattr(_ROOT_CONFIG, key) if value is None else value
+            for key, value in options.flags.items()
+        }
+        wants_hash_cache = bool(cache_hash) if cache_hash is not None else self.layout.has_hash_slot
+
+        if wants_hash_cache and not flags["frozen"]:
+            raise ValueError("Cannot set cache_hash=True without frozen=True")
+
+        if cache_hash is False and self.layout.has_hash_slot:
+            raise ValueError(
+                "Cannot set `cache_hash=False` if base class already has `cache_hash=True`"
+            )
+
+        options.cache_hash = wants_hash_cache
+
+        if not flags["gc"]:
+            if self.layout.has_non_slots_bases:
+                raise ValueError(
+                    "Cannot set gc=False when inheriting from non-struct types with a __dict__"
+                )
+
+            if dict_ or self.layout.has_dict:
+                raise ValueError("Cannot set gc=False and dict=True")
+
+            if weakref or self.layout.has_weakref:
+                raise ValueError(
+                    "Cannot set gc=False and weakref=True at the same time, due to possible "
+                    "memory corruption"
+                )
+
+        return _ClassOptions(
+            dict_,
+            flags,
+            options,
+            wants_hash_cache,
+            weakref,
+        )
+
+    def finalize_class(self) -> None:
+        tag_value, resolved_tag_field = _resolve_tag(
+            self.model_cls,
+            self.built.options,
+            self.encode_fields,
+        )
+        config = StructConfig(
+            tag=tag_value,
+            tag_field=resolved_tag_field,
+            weakref=self.model_cls.__weakrefoffset__ != 0,
+            dict=self.model_cls.__dictoffset__ != 0,
+            cache_hash=self.built.hash_cache,
+            **self.built.flags,
+        )
+        type.__setattr__(self.model_cls, "__rune_options__", self.built.options)
+        type.__setattr__(self.model_cls, "__rune_config__", config)
+        type.__setattr__(self.model_cls, "__rune_positional__", self.positional)
+        _struct_finalize(
+            self.model_cls,
+            self.fields,
+            self.encode_fields,
+            self.defaults,
+            len(self.fields) - self.positional,
+            config,
+        )
+
+    def register_model_fields(self) -> None:
+        model_fields = {name: self.field_infos[name].copy() for name in self.field_order}
+        metadata = {
+            "__model_fields__": MappingProxyType(model_fields),
+            "__model_aliases__": MappingProxyType(
+                {name: info.alias for name, info in model_fields.items() if info.alias}
+            ),
+            "__model_field_exclude__": frozenset(
+                name for name, info in model_fields.items() if info.exclude
+            ),
+            "__model_exclude_if__": MappingProxyType(
+                {
+                    name: info.exclude_if
+                    for name, info in model_fields.items()
+                    if info.exclude_if is not None
+                }
+            ),
+            "__model_layout_fields__": self.fields,
+            "__model_layout_encode_fields__": self.encode_fields,
+            "__model_layout_positional__": self.positional,
+        }
+
+        for key, value in metadata.items():
+            type.__setattr__(self.model_cls, key, value)
+
+    def register_private_attributes(self) -> None:
+        private_attributes = {}
+
+        for base in reversed(self.bases):
+            inherited = base.__dict__.get("__model_private_attributes__", {})
+            private_attributes.update(inherited)
+
+        for name, annotation in self.private_annotations.items():
+            if not name.startswith("_"):
+                continue
+
+            annotation = self._resolve_private_annotation(name, annotation)
+            private_attr = self._get_private_attr(annotation)
+
+            if private_attr is not None:
+                private_attributes[name] = private_attr
+
+        type.__setattr__(
+            self.model_cls,
+            "__model_private_attributes__",
+            MappingProxyType(private_attributes),
+        )
+
+    def register_computed_fields(self) -> None:
+        inherited = [
+            name for base in self.bases for name in getattr(base, "__model_computed_fields__", ())
+        ]
+        own = [name for name, value in self.layout.namespace.items() if _is_computed_field(value)]
+        type.__setattr__(
+            self.model_cls,
+            "__model_computed_fields__",
+            tuple(dict.fromkeys((*inherited, *own))),
+        )
+
+    def _merge_config(self) -> dict[str, Any]:
+        config = dict(_DEFAULT_MODEL_CONFIG)
+
+        for base in reversed(self.bases):
+            if (base_config := getattr(base, "model_config", None)) is None:
+                continue
+
+            if not isinstance(base_config, Mapping):
+                raise TypeError(f"{base.__name__}.model_config must be a mapping")
+
+            config |= base_config
+
+        if not isinstance(
+            owner_config := self.namespace.get("model_config", {}),
+            Mapping,
+        ):
+            raise TypeError("model_config must be a mapping")
+
+        config |= owner_config
+        invalid = next(
+            (key for key in _DEFAULT_MODEL_CONFIG if type(config[key]) is not bool),
+            None,
+        )
+
+        if invalid is not None:
+            raise TypeError(f"model_config[{invalid!r}] must be a bool")
+
+        return config
+
+    def _looks_like_class_var(self, annotation: Any) -> bool:
+        if annotation is ClassVar or get_origin(annotation) is ClassVar:
+            return True
+
+        if not isinstance(annotation, str):
+            return False
+
+        annotation = annotation.strip()
+
+        if annotation.startswith("typing."):
+            annotation = annotation.removeprefix("typing.")
+
+        return annotation == "ClassVar" or annotation.startswith("ClassVar[")
+
+    def _resolve_private_annotation(self, name: str, annotation: Any) -> Any:
+        if not isinstance(annotation, str):
+            return annotation
+
+        original_annotations = get_annotations(self.model_cls, eval_str=False)
+        type.__setattr__(
+            self.model_cls,
+            "__annotations__",
+            {**original_annotations, name: annotation},
+        )
+
+        try:
+            return get_type_hints(
+                self.model_cls,
+                include_extras=True,
+            ).get(name, annotation)
+        except (NameError, TypeError):
+            return annotation
+        finally:
+            type.__setattr__(
+                self.model_cls,
+                "__annotations__",
+                original_annotations,
+            )
+
+    def _get_private_attr(self, annotation: Any) -> Any:
+        while get_origin(annotation) is Annotated:
+            args = get_args(annotation)
+
+            for metadata in args[1:]:
+                if self._is_private_attr(metadata):
+                    return metadata
+
+            annotation = args[0]
+
+        return None
+
+    def _is_private_attr(self, value: Any) -> bool:
+        return hasattr(value, "default") and hasattr(value, "default_factory")
 
 
 class _ModelLayoutBuilder:

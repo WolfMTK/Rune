@@ -1,11 +1,14 @@
 import re
 from collections.abc import Callable
-from typing import Any, ClassVar
+from typing import Annotated, Any, ClassVar
 from uuid import UUID, uuid4
 
 import pytest
 from pydantic import PrivateAttr, SecretStr, computed_field
-from rune.struct import Field
+
+# TODO: Update the import after moving Field
+from rune.fields import Field
+from rune.validators import AfterValidator
 
 from rune import BaseModel, ConfigDict, ValidationError
 
@@ -405,3 +408,80 @@ def test_inherited_class_vars(create_module):
 
     assert Child.CONST1 == "a"
     assert Child.CONST2 == "b"
+
+
+class TestModelAnnotatedFields:
+    def test_field_reuse(self) -> None:
+        field = Field(description="Long description")
+
+        class Model(BaseModel):
+            one: int = field
+
+        assert Model(one=1).model_dump() == {"one": 1}
+
+        class AnnotatedModel(BaseModel):
+            one: Annotated[int, field]
+
+        assert AnnotatedModel(one=1).model_dump() == {"one": 1}
+
+    def test_merge_field_infos_ordering(self) -> None:
+        TheType = Annotated[
+            int,
+            AfterValidator(lambda x: x),
+            Field(le=2),
+            AfterValidator(lambda x: x * 2),
+            Field(lt=4),
+        ]
+
+        class Model(BaseModel):
+            x: TheType
+
+        assert Model(x=1).x == 2
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model(x=2)
+        # insert_assert(exc_info.value.errors(include_url=False))
+        assert exc_info.value.errors(include_url=False) == [
+            {
+                "type": "less_than",
+                "loc": ("x",),
+                "msg": "Input should be less than 4",
+                "input": 2,
+                "ctx": {"lt": 4},
+            }
+        ]
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model(x=3)
+        # insert_assert(exc_info.value.errors(include_url=False))
+        assert exc_info.value.errors(include_url=False) == [
+            {
+                "type": "less_than_equal",
+                "loc": ("x",),
+                "msg": "Input should be less than or equal to 2",
+                "input": 3,
+                "ctx": {"le": 2},
+            }
+        ]
+
+    def test_annotated_private_field_with_default(self) -> None:
+        class AnnotatedPrivateFieldModel(BaseModel):
+            _foo: Annotated[int, PrivateAttr(default=1)]
+            _bar: Annotated[str, "hello"]
+            _baz: "Annotated[str, PrivateAttr(default=2)]"
+
+        model = AnnotatedPrivateFieldModel()
+        assert model._foo == 1
+        assert model._baz == 2
+
+        assert model.__rune_private__ == {"_foo": 1, "_baz": 2}
+
+        with pytest.raises(AttributeError):
+            assert model._bar
+
+        model._bar = "world"
+        assert model._bar == "world"
+        assert model.__rune_private__ == {"_foo": 1, "_bar": "world", "_baz": 2}
+
+        with pytest.raises(AttributeError):
+            assert model.bar

@@ -136,20 +136,29 @@ class FieldInfo:
             annotation = args[0]
             metadata.extend(args[1:])
 
+        annotated_defaults = sum(
+            isinstance(item, cls) and bool({"default", "default_factory"} & item._attributes_set)
+            for item in metadata
+        )
+        assigned_default = isinstance(default, cls) and bool(
+            {"default", "default_factory"} & default._attributes_set
+        )
+
+        if annotated_defaults > 1 or (annotated_defaults and assigned_default):
+            raise TypeError("Field default is specified more than once")
+
         if isinstance(default, cls):
             metadata.append(default)
         elif default is not NODEFAULT:
-            if any(
-                isinstance(item, cls)
-                and ("default" in item._attributes_set or "default_factory" in item._attributes_set)
-                for item in metadata
-            ):
-                raise TypeError(
-                    "Field default is specified both in Annotated metadata and as a class attribute"
-                )
+            if annotated_defaults:
+                raise TypeError("Field default is specified more than once")
             metadata.append(cls(default=default))
 
-        return cls._construct(metadata, annotation=annotation)
+        result = cls._construct(metadata, annotation=annotation)
+
+        if result.default is not NODEFAULT and result.default_factory is not NODEFAULT:
+            raise TypeError("cannot specify both default and default_factory")
+        return result
 
     @classmethod
     def _construct(
@@ -279,34 +288,18 @@ def _collect_model_fields(
 
     for definition in definitions:
         name = definition.name
-        declared = FieldInfo.from_annotation(definition.annotation)
         assigned = definition.default if definition.has_default else NODEFAULT
 
-        if isinstance(assigned, FieldInfo):
-            declared = FieldInfo._construct(
-                [declared, assigned],
-                annotation=declared.annotation,
-            )
-        elif isinstance(assigned, _StructField):
-            struct_info = FieldInfo(
+        if isinstance(assigned, _StructField):
+            assigned = FieldInfo(
                 default=assigned.default,
                 default_factory=assigned.default_factory,
                 alias=assigned.alias,
                 exclude=assigned.exclude,
                 exclude_if=assigned.exclude_if,
             )
-            declared = FieldInfo._construct(
-                [declared, struct_info],
-                annotation=declared.annotation,
-            )
-        elif assigned is not NODEFAULT:
-            if declared.default is not NODEFAULT or declared.default_factory is not NODEFAULT:
-                raise TypeError(f"Field {name!r} has multiple default definitions")
 
-            declared = FieldInfo._construct(
-                [declared, FieldInfo(default=assigned)],
-                annotation=declared.annotation,
-            )
+        declared = FieldInfo.from_annotation(definition.annotation, assigned)
 
         if declared.default is not NODEFAULT and declared.default_factory is not NODEFAULT:
             raise TypeError(f"Field {name!r} cannot define both default and default_factory")
@@ -326,21 +319,47 @@ def _collect_model_fields(
     return fields
 
 
+class _FactoryDefault:
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "<factory>"
+
+
+_FACTORY_DEFAULT = _FactoryDefault()
+
+
 def _build_signature(cls: type) -> Signature:
+    return _build_model_signature(
+        cls.__model_fields__,
+        cls.__model_layout_fields__,
+        cls.__model_layout_positional__,
+    )
+
+
+def _build_model_signature(
+    model_fields: Mapping[str, FieldInfo],
+    layout_fields: tuple[str, ...],
+    positional_count: int,
+) -> Signature:
     parameters = []
-    model_fields = cls.__model_fields__
 
-    for name in cls.__model_layout_fields__:
+    for index, name in enumerate(layout_fields):
         info = model_fields[name]
-        default = info.get_default()
-
-        if default is NODEFAULT:
+        if info.default is not NODEFAULT:
+            default = info.default
+        elif info.default_factory is not NODEFAULT:
+            default = _FACTORY_DEFAULT
+        else:
             default = Parameter.empty
 
+        kind = (
+            Parameter.POSITIONAL_OR_KEYWORD if index < positional_count else Parameter.KEYWORD_ONLY
+        )
         parameters.append(
             Parameter(
                 name,
-                Parameter.POSITIONAL_OR_KEYWORD,
+                kind,
                 default=default,
                 annotation=info.annotation,
             )

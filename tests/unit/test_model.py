@@ -1,5 +1,7 @@
 import re
+import warnings
 from collections.abc import Callable
+from types import FunctionType, ModuleType
 from typing import Annotated, Any, ClassVar
 from uuid import UUID, uuid4
 
@@ -392,22 +394,103 @@ class TestModel:
 
         assert NewModel.something == 2
 
+    def test_inherited_model_field_copy(self) -> None:
+        """It should copy models used as fields by default"""
 
-def test_inherited_class_vars(create_module):
-    @create_module
-    def module():
+        class Image(BaseModel):
+            path: str
 
-        from rune import BaseModel
+            def __hash__(self):
+                return id(self)
 
-        class Base(BaseModel):
-            CONST1: "typing.ClassVar[str]" = "a"  # noqa
-            CONST2: "ClassVar[str]" = "b"
+        class Item(BaseModel):
+            images: set[Image]
 
-    class Child(module.Base):
-        pass
+        image_1 = Image(path="my_image1.png")
+        image_2 = Image(path="my_image2.png")
 
-    assert Child.CONST1 == "a"
-    assert Child.CONST2 == "b"
+        item = Item(images={image_1, image_2})
+        assert image_1 in item.images
+
+        assert id(image_1) in {id(image) for image in item.images}
+        assert id(image_2) in {id(image) for image in item.images}
+
+    def test_inherited_class_vars(
+        self, create_module: Callable[[FunctionType | str, bool, str | None], ModuleType]
+    ) -> None:
+        @create_module
+        def module():
+
+            from rune import BaseModel
+
+            class Base(BaseModel):
+                CONST1: "typing.ClassVar[str]" = "a"  # noqa
+                CONST2: "ClassVar[str]" = "b"
+
+        class Child(module.Base):
+            pass
+
+        assert Child.CONST1 == "a"
+        assert Child.CONST2 == "b"
+
+    def test_reuse_same_field(self) -> None:
+        required_field = Field()
+
+        class Model1(BaseModel):
+            required: str = required_field
+
+        class Model2(BaseModel):
+            required: str = required_field
+
+        with pytest.raises(ValidationError):
+            Model1.model_validate({})
+        with pytest.raises(ValidationError):
+            Model2.model_validate({})
+
+    def test_shadow_attribute_warn_for_redefined_fields(self) -> None:
+        class Parent:
+            foo: bool = False
+
+        with warnings.catch_warnings(record=True) as captured_warnings:
+            warnings.simplefilter("always")
+
+            class ChildWithoutRedefinedField(BaseModel, Parent):
+                pass
+
+            assert len(captured_warnings) == 0
+
+        with pytest.warns(
+            UserWarning,
+            match=r'"foo" in ".*ChildWithRedefinedField" shadows an attribute in parent ".*Parent"',
+        ):
+
+            class ChildWithRedefinedField(BaseModel, Parent):
+                foo: bool = True
+
+    def test_cannot_use_leading_underscore_field_names(self) -> None:
+        with pytest.raises(
+            TypeError,
+            match="Fields must not use names with leading underscores; e.g., use 'x' instead of '_x'",  # noqa
+        ):
+
+            class Model1(BaseModel):
+                _x: int = Field(alias="x")
+
+        with pytest.raises(
+            TypeError,
+            match="Fields must not use names with leading underscores; e.g., use 'x__' instead of '__x__'",  # noqa
+        ):
+
+            class Model2(BaseModel):
+                __x__: int = Field()
+
+        with pytest.raises(
+            TypeError,
+            match="Fields must not use names with leading underscores; e.g., use 'my_field' instead of '___'",  # noqa
+        ):
+
+            class Model3(BaseModel):
+                ___: int = Field(default=1)
 
 
 class TestModelAnnotatedFields:

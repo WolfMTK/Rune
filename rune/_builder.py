@@ -1,3 +1,4 @@
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -11,7 +12,7 @@ except ImportError:
 from rune._defaults import _DefaultFactory
 from rune._fields import _collect_field_definitions, get_namespace_annotations
 from rune._sentinel import NODEFAULT
-from rune.fields import FieldInfo, _collect_model_fields, _is_computed_field
+from rune.fields import FieldInfo, _build_model_signature, _collect_model_fields, _is_computed_field
 from rune.rune import _struct_finalize, _StructMixin
 from rune.struct import (
     _ROOT_CONFIG,
@@ -90,6 +91,7 @@ class _ModelClassBuilder:
             self.built.dict_,
             self.built.hash_cache,
         )
+        self.prepare_class_metadata()
         self.model_cls = type.__new__(
             self.metaclass,
             self.name,
@@ -98,9 +100,7 @@ class _ModelClassBuilder:
             **self.struct_options,
         )
         self.finalize_class()
-        self.register_model_fields()
         self.register_private_attributes()
-        self.register_computed_fields()
         return self.model_cls
 
     def create_root(self) -> type:
@@ -146,6 +146,13 @@ class _ModelClassBuilder:
         }
 
         for name, value in self.namespace.items():
+            if name.startswith("_") and isinstance(value, (FieldInfo, _StructField)):
+                suggested_name = name.lstrip("_") or "my_field"
+                raise TypeError(
+                    "Fields must not use names with leading underscores; "
+                    f"e.g., use {suggested_name!r} instead of {name!r}"
+                )
+
             if (
                 name in annotations
                 or name in inherited_class_vars
@@ -185,6 +192,7 @@ class _ModelClassBuilder:
             exclude_descriptors=True,
             allow_unresolved_classvar=True,
         )
+        self.warn_shadowed_attributes(definitions)
         self._validate_field_annotations(definitions)
         field_infos = _collect_model_fields(self.bases, definitions)
 
@@ -198,7 +206,6 @@ class _ModelClassBuilder:
             for name, annotation in get_namespace_annotations(self.namespace).items()
             if not name.startswith("_")
         }
-
         return tuple(definition.name for definition in definitions)
 
     def build_layout(self, original_order: tuple[str, ...]) -> None:
@@ -303,8 +310,16 @@ class _ModelClassBuilder:
             config,
         )
 
-    def register_model_fields(self) -> None:
+    def prepare_class_metadata(self) -> None:
         model_fields = {name: self.field_infos[name].copy() for name in self.field_order}
+        computed_fields = [
+            name
+            for base in self.bases
+            for name in base.__dict__.get("__model_computed_fields__", ())
+        ]
+        computed_fields.extend(
+            name for name, value in self.layout.namespace.items() if _is_computed_field(value)
+        )
         metadata = {
             "__model_fields__": MappingProxyType(model_fields),
             "__model_aliases__": MappingProxyType(
@@ -323,10 +338,14 @@ class _ModelClassBuilder:
             "__model_layout_fields__": self.fields,
             "__model_layout_encode_fields__": self.encode_fields,
             "__model_layout_positional__": self.positional,
+            "__model_computed_fields__": tuple(dict.fromkeys(computed_fields)),
         }
-
-        for key, value in metadata.items():
-            type.__setattr__(self.model_cls, key, value)
+        metadata["__rune_signature__"] = _build_model_signature(
+            metadata["__model_fields__"],
+            self.fields,
+            self.positional,
+        )
+        self.layout.namespace.update(metadata)
 
     def register_private_attributes(self) -> None:
         private_attributes = {}
@@ -351,16 +370,22 @@ class _ModelClassBuilder:
             MappingProxyType(private_attributes),
         )
 
-    def register_computed_fields(self) -> None:
-        inherited = [
-            name for base in self.bases for name in getattr(base, "__model_computed_fields__", ())
-        ]
-        own = [name for name, value in self.layout.namespace.items() if _is_computed_field(value)]
-        type.__setattr__(
-            self.model_cls,
-            "__model_computed_fields__",
-            tuple(dict.fromkeys((*inherited, *own))),
-        )
+    def warn_shadowed_attributes(self, definitions: tuple[Any, ...]) -> None:
+        class_name = self.namespace.get("__qualname__", self.name)
+
+        for definition in definitions:
+            name = definition.name
+
+            for base in self.bases:
+                if not hasattr(base, name):
+                    continue
+
+                warnings.warn(
+                    f'Field name "{name}" in "{class_name}" shadows an attribute '
+                    f'in parent "{base.__qualname__}"',
+                    UserWarning,
+                    stacklevel=4,
+                )
 
     def _merge_config(self) -> dict[str, Any]:
         config = dict(_DEFAULT_MODEL_CONFIG)

@@ -3,12 +3,11 @@
 use std::{
     ffi::{c_int, c_ulong, c_void},
     ptr,
-    sync::OnceLock,
 };
 
 use pyo3::{
     Borrowed, Bound, Py, PyAny, PyErr, PyResult, PyTraverseError, PyVisit, Python,
-    exceptions::{PyAttributeError, PyRuntimeError, PyTypeError},
+    exceptions::{PyAttributeError, PyTypeError},
     ffi, intern,
     prelude::{
         PyAnyMethods, PyDictMethods, PyStringMethods, PyTupleMethods, PyTypeMethods, pyclass,
@@ -19,34 +18,12 @@ use pyo3::{
 
 use crate::{
     common::{
-        py_typing::{default_factory_type, nodefault},
         runtime::{allocate, finish, read_slot, track_if_needed, write_slot},
-        structures::layout::ClassLayout,
+        structures::layout::{ClassLayout, finalize_class_layout},
     },
-    constants::{
-        CLASS_LAYOUT_ATTRIBUTE as LAYOUT_ATTRIBUTE, STRUCT_INFO_ATTRIBUTE as INFO_ATTRIBUTE,
-    },
+    constants::STRUCT_INFO_ATTRIBUTE as INFO_ATTRIBUTE,
 };
 
-pub(crate) enum FieldDefault {
-    Value(Py<PyAny>),
-    Factory(Py<PyAny>),
-}
-
-impl FieldDefault {
-    pub(crate) fn produce<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        match self {
-            Self::Value(value) => Ok(value.bind(py).clone()),
-            Self::Factory(factory) => factory.bind(py).call0(),
-        }
-    }
-
-    pub(crate) fn object(&self) -> &Py<PyAny> {
-        match self {
-            Self::Value(object) | Self::Factory(object) => object,
-        }
-    }
-}
 
 #[pyclass(frozen, module = "rune.rune", name = "_StructInfo")]
 pub(crate) struct StructInfo {
@@ -369,54 +346,9 @@ pub(crate) fn mixin_type(py: Python<'_>) -> PyResult<Bound<'_, PyType>> {
     }
 }
 
-fn member_offset(ty: &Bound<'_, PyType>, name: &Bound<'_, PyString>) -> PyResult<isize> {
-    let py = ty.py();
-    for base in ty.mro().iter() {
-        let namespace = base.getattr(intern!(py, "__dict__"))?;
-        let Some(descriptor) = namespace.get_item(name).ok() else {
-            continue;
-        };
-        let member_type = &raw mut ffi::PyMemberDescr_Type;
-        if descriptor.get_type().as_type_ptr() != member_type {
-            break;
-        }
-        return Ok(unsafe {
-            (*(*descriptor.as_ptr().cast::<ffi::PyMemberDescrObject>()).d_member).offset
-        });
-    }
-    Err(PyRuntimeError::new_err(format!(
-        "Failed to get offset for {}",
-        name.repr()?
-    )))
-}
 
-fn field_defaults<'py>(
-    fields: &Bound<'py, PyTuple>,
-    defaults: &Bound<'py, PyTuple>,
-) -> PyResult<Vec<Option<FieldDefault>>> {
-    let py = fields.py();
-    let nodefault = nodefault(py)?;
-    let factory_type = default_factory_type(py)?;
-    let first_default = fields.len() - defaults.len();
-    let mut out = Vec::with_capacity(fields.len());
-    for index in 0..fields.len() {
-        if index < first_default {
-            out.push(None);
-            continue;
-        }
-        let default = defaults.get_item(index - first_default)?;
-        out.push(if default.is(nodefault) {
-            None
-        } else if default.get_type().is(factory_type) {
-            Some(FieldDefault::Factory(
-                default.getattr(intern!(py, "factory"))?.unbind(),
-            ))
-        } else {
-            Some(FieldDefault::Value(default.unbind()))
-        });
-    }
-    Ok(out)
-}
+
+
 
 fn flag(config: &Bound<'_, PyAny>, name: &Bound<'_, PyString>) -> PyResult<bool> {
     config.getattr(name)?.is_truthy()
@@ -432,37 +364,16 @@ pub(crate) fn _struct_finalize<'py>(
     config: &Bound<'py, PyAny>,
 ) -> PyResult<()> {
     let py = cls.py();
-    let names = fields
-        .iter()
-        .map(|name| Ok(name.cast_into::<PyString>()?.unbind()))
-        .collect::<PyResult<Vec<_>>>()?;
-    let encode_names = encode_fields
-        .iter()
-        .map(|name| Ok(name.cast_into::<PyString>()?.unbind()))
-        .collect::<PyResult<Vec<_>>>()?;
-    let offsets = names
-        .iter()
-        .map(|name| member_offset(cls, name.bind(py)))
-        .collect::<PyResult<Vec<_>>>()?;
+    let layout = finalize_class_layout(
+        cls,
+        fields,
+        encode_fields,
+        defaults,
+        keyword_only,
+    )?;
     let tag_field = config.getattr(intern!(py, "tag_field"))?;
     let gc = flag(config, intern!(py, "gc"))?;
     let frozen = flag(config, intern!(py, "frozen"))?;
-    let layout = Bound::new(
-        py,
-        ClassLayout {
-            field_defaults: field_defaults(fields, defaults)?,
-            field_types: OnceLock::new(),
-            positional: names.len() - keyword_only,
-            names,
-            encode_names,
-            offsets,
-            post_init: cls
-                .getattr_opt(intern!(py, "__post_init__"))?
-                .map(Bound::unbind),
-            owner: cls.as_ptr() as usize,
-        },
-    )?;
-    cls.setattr(intern!(py, LAYOUT_ATTRIBUTE), layout.clone())?;
     let info = StructInfo {
         fields: fields.clone().unbind(),
         encode_fields: encode_fields.clone().unbind(),
@@ -483,24 +394,32 @@ pub(crate) fn _struct_finalize<'py>(
     };
     cls.setattr(intern!(py, INFO_ATTRIBUTE), Bound::new(py, info)?)?;
     let pointer = cls.as_type_ptr();
+
     unsafe {
         (*pointer).tp_vectorcall = Some(struct_vectorcall);
-        if let (Some(current), Some(base)) = ((*pointer).tp_new, ffi::PyBaseObject_Type.tp_new)
+
+        if let (Some(current), Some(base)) =
+            ((*pointer).tp_new, ffi::PyBaseObject_Type.tp_new)
             && ptr::fn_addr_eq(current, base)
         {
             (*pointer).tp_new = Some(struct_new);
         }
+
         if !gc {
             let flags = (&raw mut (*pointer).tp_flags).cast::<c_ulong>();
             *flags &= !ffi::Py_TPFLAGS_HAVE_GC;
+
             (*pointer).tp_dealloc = Some(crate::common::runtime::nogc_dealloc);
             (*pointer).tp_free = Some(ffi::PyObject_Free);
         }
+
         if frozen {
             (*pointer).tp_setattro = Some(frozen_setattro);
         }
+
         ffi::PyType_Modified(pointer);
     }
+
     Ok(())
 }
 

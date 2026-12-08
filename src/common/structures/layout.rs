@@ -1,12 +1,9 @@
 use std::sync::{Arc, OnceLock};
 
-use pyo3::{
-    Bound, Py, PyAny, PyResult, Python, intern,
-    prelude::{PyAnyMethods, PyDictMethods, PyStringMethods},
-    pyclass, pymethods,
-    types::{PyByteArray, PyDict, PyList, PySet, PyString, PyTupleMethods, PyType},
-};
-
+use pyo3::{ffi, intern, prelude::{PyAnyMethods, PyDictMethods, PyStringMethods}, pyclass, pymethods, types::{PyByteArray, PyDict, PyList, PySet, PyString, PyTupleMethods, PyType}, Bound, Py, PyAny, PyResult, Python};
+use pyo3::exceptions::PyRuntimeError;
+use pyo3::prelude::PyTypeMethods;
+use pyo3::types::PyTuple;
 use crate::{
     common::{
         cache::{cached_fields, plain_fields},
@@ -16,12 +13,34 @@ use crate::{
             resolve_generic_fields, resolve_namedtuple_fields, time, timedelta, type_args,
             type_origin,
         },
-        r#struct::{FieldDefault, StructInfo},
+        r#struct::StructInfo,
         structures::compiler::accepts_unset,
     },
     constants::CLASS_LAYOUT_ATTRIBUTE,
     msgpack::structures::MsgpackWriter,
 };
+use crate::common::py_typing::{default_factory_type, nodefault};
+
+pub(crate) enum FieldDefault {
+    Value(Py<PyAny>),
+    Factory(Py<PyAny>),
+}
+
+impl FieldDefault {
+    pub(crate) fn produce<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match self {
+            Self::Value(value) => Ok(value.bind(py).clone()),
+            Self::Factory(factory) => factory.bind(py).call0(),
+        }
+    }
+
+    pub(crate) fn object(&self) -> &Py<PyAny> {
+        match self {
+            Self::Value(object) | Self::Factory(object) => object,
+        }
+    }
+}
+
 
 #[pyclass(frozen, module = "rune.rune", name = "_ClassLayout")]
 pub(crate) struct ClassLayout {
@@ -497,4 +516,100 @@ impl TupleLayout {
             fields,
         })
     }
+}
+
+fn member_offset(ty: &Bound<'_, PyType>, name: &Bound<'_, PyString>) -> PyResult<isize> {
+    let py = ty.py();
+    for base in ty.mro().iter() {
+        let namespace = base.getattr(intern!(py, "__dict__"))?;
+        let Some(descriptor) = namespace.get_item(name).ok() else {
+            continue;
+        };
+        let member_type = &raw mut ffi::PyMemberDescr_Type;
+        if descriptor.get_type().as_type_ptr() != member_type {
+            break;
+        }
+        return Ok(unsafe {
+            (*(*descriptor.as_ptr().cast::<ffi::PyMemberDescrObject>()).d_member).offset
+        });
+    }
+    Err(PyRuntimeError::new_err(format!(
+        "Failed to get offset for {}",
+        name.repr()?
+    )))
+}
+
+fn field_defaults<'py>(
+    fields: &Bound<'py, PyTuple>,
+    defaults: &Bound<'py, PyTuple>,
+) -> PyResult<Vec<Option<FieldDefault>>> {
+    let py = fields.py();
+    let nodefault = nodefault(py)?;
+    let factory_type = default_factory_type(py)?;
+    let first_default = fields.len() - defaults.len();
+    let mut out = Vec::with_capacity(fields.len());
+    for index in 0..fields.len() {
+        if index < first_default {
+            out.push(None);
+            continue;
+        }
+        let default = defaults.get_item(index - first_default)?;
+        out.push(if default.is(nodefault) {
+            None
+        } else if default.get_type().is(factory_type) {
+            Some(FieldDefault::Factory(
+                default.getattr(intern!(py, "factory"))?.unbind(),
+            ))
+        } else {
+            Some(FieldDefault::Value(default.unbind()))
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn finalize_class_layout<'py>(
+    cls: &Bound<'py, PyType>,
+    fields: &Bound<'py, PyTuple>,
+    encode_fields: &Bound<'py, PyTuple>,
+    defaults: &Bound<'py, PyTuple>,
+    keyword_only: usize,
+) -> PyResult<Bound<'py, ClassLayout>> {
+    let py = cls.py();
+
+    let names = fields
+        .iter()
+        .map(|name| Ok(name.cast_into::<PyString>()?.unbind()))
+        .collect::<PyResult<Vec<_>>>()?;
+
+    let encode_names = encode_fields
+        .iter()
+        .map(|name| Ok(name.cast_into::<PyString>()?.unbind()))
+        .collect::<PyResult<Vec<_>>>()?;
+
+    let offsets = names
+        .iter()
+        .map(|name| member_offset(cls, name.bind(py)))
+        .collect::<PyResult<Vec<_>>>()?;
+
+    let field_defaults = field_defaults(fields, defaults)?;
+
+    let layout = Bound::new(
+        py,
+        ClassLayout {
+            field_defaults,
+            field_types: OnceLock::new(),
+            positional: names.len() - keyword_only,
+            names,
+            encode_names,
+            offsets,
+            post_init: cls
+                .getattr_opt(intern!(py, "__post_init__"))?
+                .map(Bound::unbind),
+            owner: cls.as_ptr() as usize,
+        },
+    )?;
+
+    cls.setattr(intern!(py, CLASS_LAYOUT_ATTRIBUTE), layout.clone())?;
+
+    Ok(layout)
 }

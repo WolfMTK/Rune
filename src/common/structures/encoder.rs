@@ -32,12 +32,12 @@ use crate::{
         raw::{Raw, buffer_bytes},
         recursion_limit,
         runtime::borrow_slot,
-        r#struct::{FieldDefault, StructInfo},
+        r#struct::StructInfo,
         structures::{
             datetime_format::TextBuf,
             enums::{BytesType, DecimalFormat, Kind, Order, Token, UuidFormat},
             layout::{
-                Field, FieldHint, Slot, StructLayout, StructSettings, is_empty_container_type,
+                Field, FieldHint, Slot, StructLayout, StructSettings, is_empty_container_type, FieldDefault
             },
             options::Hook,
             plan::Plan,

@@ -1,5 +1,4 @@
-use pyo3::{pyclass, pymethods, Bound, Py, PyAny, PyResult, Python};
-use pyo3::sync::PyOnceLock;
+use pyo3::{Bound, Py, PyAny, PyResult, Python, pyclass, pymethods, sync::PyOnceLock};
 
 static MISSING: PyOnceLock<Py<Missing>> = PyOnceLock::new();
 static NODEFAULT: PyOnceLock<Py<NoDefault>> = PyOnceLock::new();

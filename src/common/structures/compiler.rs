@@ -436,7 +436,7 @@ impl<'py> Compiler<'py> {
         let fields = layout
             .fields
             .into_iter()
-            .zip(&info.get().field_defaults)
+            .zip(&info.get().layout.get().field_defaults)
             .map(|(field, default)| {
                 let node = self.compile(field.ty.bind(self.py))?;
                 let hint = FieldDecode::of(&self.nodes, node);

@@ -1,6 +1,6 @@
 import builtins
 from collections.abc import Callable, Iterable
-from typing import Any, Final, TypeVar, overload, Self
+from typing import Any, Final, Self, TypeVar, overload
 
 _T = TypeVar("_T")
 

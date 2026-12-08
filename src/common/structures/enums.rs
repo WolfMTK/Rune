@@ -22,9 +22,8 @@ use crate::{
         },
         raw::Raw,
         reader::{Text, kind},
-        r#struct::StructInfo,
         structures::{
-            layout::StructLayout,
+            layout::{ClassLayout, StructLayout},
             plan::{ArrayPlan, EnumPlan, LiteralPlan, StructPlan, TuplePlan, UnionPlan},
             values::string_from_read_text,
         },
@@ -305,7 +304,7 @@ impl Primitive {
 
 pub(crate) enum Constructor {
     Direct {
-        info: Py<StructInfo>,
+        layout: Py<ClassLayout>,
         class: Py<PyType>,
         alias: Option<Py<PyAny>>,
         post_init: Option<Py<PyAny>>,
@@ -325,12 +324,16 @@ impl Constructor {
         } else {
             return Ok(Self::Init);
         };
+
         let py = ty.py();
+
         if !has_default_call(class)? && !has_own_struct_info(class)? {
             return Ok(Self::Init);
         }
+
+        let info = struct_info(class)?;
         Ok(Self::Direct {
-            info: struct_info(class)?.unbind(),
+            layout: info.get().layout.clone_ref(py),
             class: class.cast::<PyType>()?.clone().unbind(),
             alias,
             post_init: class

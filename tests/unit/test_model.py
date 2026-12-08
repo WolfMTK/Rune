@@ -1,8 +1,9 @@
 import re
 import warnings
 from collections.abc import Callable
+from functools import cached_property
 from types import FunctionType, ModuleType
-from typing import Annotated, Any, ClassVar
+from typing import Annotated, Any, ClassVar, Literal
 from uuid import UUID, uuid4
 
 import pytest
@@ -23,6 +24,15 @@ class UltraSimpleModel(BaseModel):
 class ParentModel(BaseModel):
     grape: bool
     banana: UltraSimpleModel
+
+
+class NoneCheckModel(BaseModel):
+    existing_str_value: str = "foo"
+    required_str_value: str = ...
+    required_str_none_value: str | None = ...
+    existing_bytes_value: bytes = b"foo"
+    required_bytes_value: bytes = ...
+    required_bytes_none_value: bytes | None = ...
 
 
 class TestModel:
@@ -394,45 +404,6 @@ class TestModel:
 
         assert NewModel.something == 2
 
-    def test_inherited_model_field_copy(self) -> None:
-        """It should copy models used as fields by default"""
-
-        class Image(BaseModel):
-            path: str
-
-            def __hash__(self):
-                return id(self)
-
-        class Item(BaseModel):
-            images: set[Image]
-
-        image_1 = Image(path="my_image1.png")
-        image_2 = Image(path="my_image2.png")
-
-        item = Item(images={image_1, image_2})
-        assert image_1 in item.images
-
-        assert id(image_1) in {id(image) for image in item.images}
-        assert id(image_2) in {id(image) for image in item.images}
-
-    def test_inherited_class_vars(
-        self, create_module: Callable[[FunctionType | str, bool, str | None], ModuleType]
-    ) -> None:
-        @create_module
-        def module():
-
-            from rune import BaseModel
-
-            class Base(BaseModel):
-                CONST1: "typing.ClassVar[str]" = "a"  # noqa
-                CONST2: "ClassVar[str]" = "b"
-
-        class Child(module.Base):
-            pass
-
-        assert Child.CONST1 == "a"
-        assert Child.CONST2 == "b"
-
     def test_reuse_same_field(self) -> None:
         required_field = Field()
 
@@ -492,38 +463,37 @@ class TestModel:
             class Model3(BaseModel):
                 ___: int = Field(default=1)
 
-
-def test_shadow_attribute() -> None:
-    class Model(BaseModel):
-        foo: str
-
-        @classmethod
-        def __rune_init_subclass__(cls, **kwargs: Any):
-            super().__rune_init_subclass__(**kwargs)
-            for key in cls.model_fields.keys():
-                setattr(cls, key, getattr(cls, key, "") + " edited!")
-
-    class One(Model):
-        foo: str = "abc"
-
-    with pytest.warns(
-        UserWarning, match=r'"foo" in ".*Two" shadows an attribute in parent ".*One"'
-    ):
-
-        class Two(One):
+    def test_shadow_attribute(self) -> None:
+        class Model(BaseModel):
             foo: str
 
-    with pytest.warns(
-        UserWarning, match=r'"foo" in ".*Three" shadows an attribute in parent ".*One"'
-    ):
+            @classmethod
+            def __rune_init_subclass__(cls, **kwargs: Any):
+                super().__rune_init_subclass__(**kwargs)
+                for key in cls.model_fields.keys():
+                    setattr(cls, key, getattr(cls, key, "") + " edited!")
 
-        class Three(One):
-            foo: str = "xyz"
+        class One(Model):
+            foo: str = "abc"
 
-    assert getattr(Model, "foo", None) is None
-    assert getattr(One, "foo", None) == " edited!"
-    assert getattr(Two, "foo", None) == " edited! edited!"
-    assert getattr(Three, "foo", None) == " edited! edited!"
+        with pytest.warns(
+            UserWarning, match=r'"foo" in ".*Two" shadows an attribute in parent ".*One"'
+        ):
+
+            class Two(One):
+                foo: str
+
+        with pytest.warns(
+            UserWarning, match=r'"foo" in ".*Three" shadows an attribute in parent ".*One"'
+        ):
+
+            class Three(One):
+                foo: str = "xyz"
+
+        assert getattr(Model, "foo", None) is None
+        assert getattr(One, "foo", None) == " edited!"
+        assert getattr(Two, "foo", None) == " edited! edited!"
+        assert getattr(Three, "foo", None) == " edited! edited!"
 
 
 class TestModelAnnotatedFields:
@@ -601,3 +571,42 @@ class TestModelAnnotatedFields:
 
         with pytest.raises(AttributeError):
             assert model.bar
+
+
+class TestModelInheritance:
+    def test_inherited_class_vars(
+        self, create_module: Callable[[FunctionType | str, bool, str | None], ModuleType]
+    ) -> None:
+        @create_module
+        def module():
+
+            from rune import BaseModel
+
+            class Base(BaseModel):
+                CONST1: "typing.ClassVar[str]" = "a"  # noqa
+                CONST2: "ClassVar[str]" = "b"
+
+        class Child(module.Base):
+            pass
+
+        assert Child.CONST1 == "a"
+        assert Child.CONST2 == "b"
+
+    def test_inherited_model_field_copy(self) -> None:
+        class Image(BaseModel):
+            path: str
+
+            def __hash__(self):
+                return id(self)
+
+        class Item(BaseModel):
+            images: set[Image]
+
+        image_1 = Image(path="my_image1.png")
+        image_2 = Image(path="my_image2.png")
+
+        item = Item(images={image_1, image_2})
+        assert image_1 in item.images
+
+        assert id(image_1) in {id(image) for image in item.images}
+        assert id(image_2) in {id(image) for image in item.images}

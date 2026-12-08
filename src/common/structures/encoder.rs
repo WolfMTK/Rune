@@ -1043,7 +1043,7 @@ fn is_omitted_field(
         return Ok(false);
     }
     let default = match struct_default {
-        Some((info, index)) => match &info.get().field_defaults[index] {
+        Some((info, index)) => match &info.get().layout.get().field_defaults[index] {
             None => return Ok(false),
             Some(FieldDefault::Factory(factory)) => {
                 let factory = factory.bind(value.py());

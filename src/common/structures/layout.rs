@@ -3,6 +3,7 @@ use std::sync::{Arc, OnceLock};
 use pyo3::{
     Bound, Py, PyAny, PyResult, Python, intern,
     prelude::{PyAnyMethods, PyDictMethods, PyStringMethods},
+    pyclass, pymethods,
     types::{PyByteArray, PyDict, PyList, PySet, PyString, PyTupleMethods},
 };
 
@@ -20,6 +21,62 @@ use crate::{
     },
     msgpack::structures::MsgpackWriter,
 };
+
+#[pyclass(frozen, module = "rune.rune", name = "_ClassLayout")]
+pub(crate) struct ClassLayout {
+    pub(crate) names: Vec<Py<PyString>>,
+    pub(crate) encode_names: Vec<Py<PyString>>,
+    pub(crate) offsets: Vec<isize>,
+    pub(crate) field_defaults: Vec<Option<FieldDefault>>,
+    pub(crate) positional: usize,
+    pub(crate) post_init: Option<Py<PyAny>>,
+    pub(crate) owner: usize,
+    pub(crate) field_types: OnceLock<Py<PyAny>>,
+}
+
+#[pymethods]
+impl ClassLayout {
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        for default in self.field_defaults.iter().flatten() {
+            visit.call(default.object())?;
+        }
+        visit.call(&self.post_init)?;
+        visit.call(self.field_types.get())?;
+        Ok(())
+    }
+}
+
+impl ClassLayout {
+    pub(crate) fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub(crate) fn field_types<'py>(
+        &self,
+        py: Python<'py>,
+        resolve: impl FnOnce() -> PyResult<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(types) = self.field_types.get() {
+            return Ok(types.bind(py).clone());
+        }
+
+        let types = resolve()?;
+        let _ = self.field_types.set(types.clone().unbind());
+
+        Ok(types)
+    }
+
+    pub(crate) fn produce_default<'py>(
+        &self,
+        py: Python<'py>,
+        index: usize,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        self.field_defaults[index]
+            .as_ref()
+            .map(|default| default.produce(py))
+            .transpose()
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FieldHint {
@@ -347,19 +404,20 @@ impl StructLayout {
             _ => None,
         };
         if let Some(info) = &settings.info {
-            let info = info.get();
-            for (field, name) in fields.iter_mut().zip(&info.encode_names) {
+            let layout = info.get().layout.get();
+            for (field, name) in fields.iter_mut().zip(&layout.encode_names) {
                 field.set_name(name.bind(ty.py()).to_str()?);
             }
-            for (field, default) in fields.iter_mut().zip(&info.field_defaults) {
+            for (field, default) in fields.iter_mut().zip(&layout.field_defaults) {
                 field.set_default(ty.py(), default.as_ref());
             }
         }
         let slots = if let Some(info) = &settings.info {
-            let info = info.get();
-            if info.owner == ty.as_ptr() as usize {
+            let layout = info.get().layout.get();
+            if layout.owner == ty.as_ptr() as usize {
                 Some(
-                    info.offsets
+                    layout
+                        .offsets
                         .iter()
                         .zip(&fields)
                         .map(|(offset, field)| Slot::new(ty.py(), field, *offset))

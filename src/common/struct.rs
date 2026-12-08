@@ -18,7 +18,10 @@ use pyo3::{
 };
 
 use crate::{
-    common::py_typing::{default_factory_type, nodefault},
+    common::{
+        py_typing::{default_factory_type, nodefault},
+        structures::layout::ClassLayout,
+    },
     constants::STRUCT_INFO_ATTRIBUTE as INFO_ATTRIBUTE,
 };
 
@@ -52,19 +55,12 @@ pub(crate) struct StructInfo {
     defaults: Py<PyTuple>,
     #[pyo3(get)]
     config: Py<PyAny>,
-    pub(crate) names: Vec<Py<PyString>>,
-    pub(crate) encode_names: Vec<Py<PyString>>,
-    pub(crate) offsets: Vec<isize>,
-    pub(crate) field_defaults: Vec<Option<FieldDefault>>,
-    pub(crate) positional: usize,
-    pub(crate) post_init: Option<Py<PyAny>>,
+    pub(crate) layout: Py<ClassLayout>,
     pub(crate) tag: Option<Py<PyAny>>,
     pub(crate) tag_field: Option<Py<PyString>>,
     pub(crate) array_like: bool,
     pub(crate) omit_defaults: bool,
     pub(crate) forbid_unknown_fields: bool,
-    field_types: OnceLock<Py<PyAny>>,
-    pub(crate) owner: usize,
 }
 
 #[pymethods]
@@ -74,19 +70,15 @@ impl StructInfo {
         visit.call(&self.encode_fields)?;
         visit.call(&self.defaults)?;
         visit.call(&self.config)?;
-        for default in self.field_defaults.iter().flatten() {
-            visit.call(default.object())?;
-        }
-        visit.call(&self.post_init)?;
+        visit.call(&self.layout)?;
         visit.call(&self.tag)?;
-        visit.call(self.field_types.get())?;
         Ok(())
     }
 }
 
 impl StructInfo {
     pub(crate) fn len(&self) -> usize {
-        self.names.len()
+        self.layout.get().len()
     }
 
     pub(crate) fn field_types<'py>(
@@ -94,12 +86,7 @@ impl StructInfo {
         py: Python<'py>,
         resolve: impl FnOnce() -> PyResult<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        if let Some(types) = self.field_types.get() {
-            return Ok(types.bind(py).clone());
-        }
-        let types = resolve()?;
-        let _ = self.field_types.set(types.clone().unbind());
-        Ok(types)
+        self.layout.get().field_types(py, resolve)
     }
 
     pub(crate) fn produce_default<'py>(
@@ -107,10 +94,7 @@ impl StructInfo {
         py: Python<'py>,
         index: usize,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
-        self.field_defaults[index]
-            .as_ref()
-            .map(|default| default.produce(py))
-            .transpose()
+        self.layout.get().produce_default(py, index)
     }
 }
 
@@ -122,7 +106,7 @@ pub(crate) fn own_info<'py>(ty: &Bound<'py, PyType>) -> PyResult<Option<Bound<'p
     let Ok(info) = info.cast_into::<StructInfo>() else {
         return Ok(None);
     };
-    Ok((info.get().owner == ty.as_ptr() as usize).then_some(info))
+    Ok((info.get().layout.get().owner == ty.as_ptr() as usize).then_some(info))
 }
 
 pub(crate) fn require_info<'py>(ty: &Bound<'py, PyType>) -> PyResult<Bound<'py, StructInfo>> {
@@ -182,8 +166,9 @@ pub(crate) fn field_value<'py>(
     info: &StructInfo,
     index: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
-    read_slot(object, info.offsets[index])
-        .ok_or_else(|| unset_field(info.names[index].bind(object.py())))
+    let layout = info.layout.get();
+    read_slot(object, layout.offsets[index])
+        .ok_or_else(|| unset_field(layout.names[index].bind(object.py())))
 }
 
 fn is_gc_type(ty: *mut ffi::PyTypeObject) -> bool {
@@ -197,17 +182,20 @@ pub(crate) fn may_be_tracked(value: *mut ffi::PyObject) -> bool {
     }
 }
 
-pub(crate) fn untrack_if_possible(object: &Bound<'_, PyAny>, info: &StructInfo) {
+fn untrack_if_possible(object: &Bound<'_, PyAny>, layout: &ClassLayout) {
     let pointer = object.as_ptr();
+
     unsafe {
         if ffi::PyObject_GC_IsTracked(pointer) == 0 {
             return;
         }
     }
-    let tracked = info.offsets.iter().any(|&offset| {
+
+    let tracked = layout.offsets.iter().any(|&offset| {
         let value = unsafe { *slot_pointer(pointer, offset) };
         !value.is_null() && may_be_tracked(value)
     });
+
     if !tracked {
         unsafe { ffi::PyObject_GC_UnTrack(pointer.cast()) };
     }
@@ -275,29 +263,35 @@ fn check_abstract(ty: &Bound<'_, PyType>) -> PyResult<()> {
 
 pub(crate) fn finish<'py>(
     object: Bound<'py, PyAny>,
-    info: &StructInfo,
+    layout: &ClassLayout,
     run_post_init: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    untrack_if_possible(&object, info);
-    if run_post_init && let Some(post_init) = &info.post_init {
+    untrack_if_possible(&object, layout);
+
+    if run_post_init && let Some(post_init) = &layout.post_init {
         post_init.bind(object.py()).call1((&object,))?;
     }
+
     Ok(object)
 }
 
 fn find_field(info: &StructInfo, name: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
-    if let Some(index) = info
+    let layout = info.layout.get();
+
+    if let Some(index) = layout
         .names
         .iter()
         .position(|field| field.as_ptr() == name.as_ptr())
     {
         return Ok(Some(index));
     }
-    for (index, field) in info.names.iter().enumerate() {
+
+    for (index, field) in layout.names.iter().enumerate() {
         if field.bind(name.py()).as_any().eq(name)? {
             return Ok(Some(index));
         }
     }
+
     Ok(None)
 }
 
@@ -307,19 +301,26 @@ fn construct<'a, 'py: 'a>(
     keywords: impl Iterator<Item = (Borrowed<'a, 'py, PyAny>, Borrowed<'a, 'py, PyAny>)>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = ty.py();
+
     if unsafe { ffi::PyType_HasFeature(ty.as_type_ptr(), ffi::Py_TPFLAGS_IS_ABSTRACT) } != 0 {
         check_abstract(ty)?;
     }
+
     let info = require_info(ty)?;
     let info = info.get();
+    let layout = info.layout.get();
     let given = positional.len();
-    if given > info.positional {
+
+    if given > layout.positional {
         return Err(PyTypeError::new_err("Extra positional arguments provided"));
     }
+
     let object = allocate(ty)?;
+
     for (index, value) in positional.enumerate() {
-        write_slot(&object, info.offsets[index], value.to_owned());
+        write_slot(&object, layout.offsets[index], value.to_owned());
     }
+
     for (name, value) in keywords {
         let name = name.to_owned();
         let Some(index) = find_field(info, &name)? else {
@@ -332,21 +333,21 @@ fn construct<'a, 'py: 'a>(
                 "Argument '{name}' given by name and position"
             )));
         }
-        write_slot(&object, info.offsets[index], value.to_owned());
+        write_slot(&object, layout.offsets[index], value.to_owned());
     }
     for index in given..info.len() {
-        if read_slot(&object, info.offsets[index]).is_some() {
+        if read_slot(&object, layout.offsets[index]).is_some() {
             continue;
         }
         let Some(default) = info.produce_default(py, index)? else {
             return Err(PyTypeError::new_err(format!(
                 "Missing required argument '{}'",
-                info.names[index].bind(py)
+                layout.names[index].bind(py)
             )));
         };
-        write_slot(&object, info.offsets[index], default);
+        write_slot(&object, layout.offsets[index], default);
     }
-    finish(object, info, true)
+    finish(object, info.layout.get(), true)
 }
 
 fn raise(py: Python<'_>, err: PyErr) -> *mut ffi::PyObject {
@@ -603,20 +604,27 @@ pub(crate) fn _struct_finalize<'py>(
     let tag_field = config.getattr(intern!(py, "tag_field"))?;
     let gc = flag(config, intern!(py, "gc"))?;
     let frozen = flag(config, intern!(py, "frozen"))?;
+    let layout = Bound::new(
+        py,
+        ClassLayout {
+            field_defaults: field_defaults(fields, defaults)?,
+            field_types: OnceLock::new(),
+            positional: names.len() - keyword_only,
+            names,
+            encode_names,
+            offsets,
+            post_init: cls
+                .getattr_opt(intern!(py, "__post_init__"))?
+                .map(Bound::unbind),
+            owner: cls.as_ptr() as usize,
+        },
+    )?;
     let info = StructInfo {
         fields: fields.clone().unbind(),
         encode_fields: encode_fields.clone().unbind(),
         defaults: defaults.clone().unbind(),
         config: config.clone().unbind(),
-        field_defaults: field_defaults(fields, defaults)?,
-        field_types: OnceLock::new(),
-        positional: names.len() - keyword_only,
-        names,
-        encode_names,
-        offsets,
-        post_init: cls
-            .getattr_opt(intern!(py, "__post_init__"))?
-            .map(Bound::unbind),
+        layout: layout.unbind(),
         tag: (!tag_field.is_none())
             .then(|| config.getattr(intern!(py, "tag")))
             .transpose()?
@@ -628,7 +636,6 @@ pub(crate) fn _struct_finalize<'py>(
         array_like: flag(config, intern!(py, "array_like"))?,
         omit_defaults: flag(config, intern!(py, "omit_defaults"))?,
         forbid_unknown_fields: flag(config, intern!(py, "forbid_unknown_fields"))?,
-        owner: cls.as_ptr() as usize,
     };
     cls.setattr(intern!(py, INFO_ATTRIBUTE), Bound::new(py, info)?)?;
     let pointer = cls.as_type_ptr();
@@ -674,15 +681,18 @@ pub(crate) fn _struct_values<'py>(object: &Bound<'py, PyAny>) -> PyResult<Bound<
 pub(crate) fn _struct_copy<'py>(object: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     let info = info_of(object)?;
     let info = info.get();
+    let layout = info.layout.get();
     let copy = allocate(&object.get_type())?;
+
     for index in 0..info.len() {
         write_slot(
             &copy,
-            info.offsets[index],
+            layout.offsets[index],
             field_value(object, info, index)?,
         );
     }
-    finish(copy, info, false)
+
+    finish(copy, info.layout.get(), false)
 }
 
 #[pyfunction]
@@ -694,11 +704,12 @@ pub(crate) fn _struct_replace<'py>(
     let py = object.py();
     let info = info_of(object)?;
     let info = info.get();
+    let layout = info.layout.get();
     let ty = object.get_type();
     let mut remaining = changes.len();
     let copy = allocate(&ty)?;
     for index in 0..info.len() {
-        let name = info.names[index].bind(py);
+        let name = layout.names[index].bind(py);
         let value = match changes.get_item(name)? {
             Some(value) => {
                 remaining -= 1;
@@ -706,7 +717,7 @@ pub(crate) fn _struct_replace<'py>(
             }
             None => field_value(object, info, index)?,
         };
-        write_slot(&copy, info.offsets[index], value);
+        write_slot(&copy, layout.offsets[index], value);
     }
     if remaining > 0 {
         for name in changes.keys() {
@@ -719,7 +730,7 @@ pub(crate) fn _struct_replace<'py>(
             }
         }
     }
-    finish(copy, info, true)
+    finish(copy, info.layout.get(), true)
 }
 
 #[pyfunction]

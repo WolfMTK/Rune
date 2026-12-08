@@ -159,10 +159,10 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
         plan: &StructPlan,
         first_index: usize,
     ) -> Decoded<'py> {
-        let Constructor::Direct { info, class, .. } = &plan.constructor else {
+        let Constructor::Direct { layout, class, .. } = &plan.constructor else {
             unreachable!("direct decoding requires a direct constructor")
         };
-        let info = info.get();
+        let layout = layout.get();
         let instance = r#struct::allocate(class.bind(self.py))?;
         let mut index = first_index;
         let mut next_slot = 0;
@@ -177,7 +177,7 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
                 Some(slot) => {
                     next_slot = slot + 1;
                     let value = self.decode_field(&plan.fields[slot])?;
-                    r#struct::write_slot(&instance, info.offsets[slot], value);
+                    r#struct::write_slot(&instance, layout.offsets[slot], value);
                 }
                 None => {
                     plan.check_unknown_key(&key)?;

@@ -31,7 +31,8 @@ use crate::{
         },
         raw::{Raw, buffer_bytes},
         recursion_limit,
-        r#struct::{FieldDefault, StructInfo, borrow_slot},
+        runtime::borrow_slot,
+        r#struct::{FieldDefault, StructInfo},
         structures::{
             datetime_format::TextBuf,
             enums::{BytesType, DecimalFormat, Kind, Order, Token, UuidFormat},

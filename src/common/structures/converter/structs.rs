@@ -12,7 +12,7 @@ use crate::common::{
     naming::type_name_of,
     py_typing::type_origin,
     reader::{Key, Reader, Text, kind},
-    r#struct,
+    runtime,
     structures::{
         converter::{
             convert::ObjectConverter, decode::Converter, predicates::is_typed_dict,
@@ -163,7 +163,7 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
             unreachable!("direct decoding requires a direct constructor")
         };
         let layout = layout.get();
-        let instance = r#struct::allocate(class.bind(self.py))?;
+        let instance = runtime::allocate(class.bind(self.py))?;
         let mut index = first_index;
         let mut next_slot = 0;
         while let Some(key) = self.wire.next_key(len, index)? {
@@ -177,7 +177,7 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
                 Some(slot) => {
                     next_slot = slot + 1;
                     let value = self.decode_field(&plan.fields[slot])?;
-                    r#struct::write_slot(&instance, layout.offsets[slot], value);
+                    runtime::write_slot(&instance, layout.offsets[slot], value);
                 }
                 None => {
                     plan.check_unknown_key(&key)?;

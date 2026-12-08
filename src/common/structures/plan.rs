@@ -24,7 +24,7 @@ use crate::{
             timedelta, type_args, type_origin, uuid,
         },
         reader::kind,
-        r#struct,
+        runtime,
         structures::{
             compiler::Compiler,
             enums::{
@@ -604,10 +604,10 @@ impl StructPlan {
         let mut should_untrack = !matches!(self.gc_mode, GcMode::AlwaysTracked);
 
         for (index, field) in self.fields.iter().enumerate() {
-            if let Some(value) = r#struct::borrow_slot(&instance, layout.offsets[index]) {
+            if let Some(value) = runtime::borrow_slot(&instance, layout.offsets[index]) {
                 if matches!(self.gc_mode, GcMode::Scan)
                     && should_untrack
-                    && r#struct::may_be_tracked(value.as_ptr())
+                    && runtime::may_be_tracked(value.as_ptr())
                 {
                     should_untrack = false;
                 }
@@ -624,12 +624,12 @@ impl StructPlan {
 
             if matches!(self.gc_mode, GcMode::Scan)
                 && should_untrack
-                && r#struct::may_be_tracked(value.as_ptr())
+                && runtime::may_be_tracked(value.as_ptr())
             {
                 should_untrack = false;
             }
 
-            r#struct::write_slot(&instance, layout.offsets[index], value);
+            runtime::write_slot(&instance, layout.offsets[index], value);
         }
 
         if let Some(alias) = alias {
@@ -637,7 +637,7 @@ impl StructPlan {
         }
 
         if should_untrack {
-            r#struct::untrack(&instance);
+            runtime::untrack(&instance);
         }
 
         if let Some(post_init) = post_init {
@@ -666,7 +666,7 @@ impl StructPlan {
             return self.instantiate_by_call(py, values);
         };
         let layout = layout.get();
-        let instance = r#struct::allocate(class.bind(py))?;
+        let instance = runtime::allocate(class.bind(py))?;
         for (index, (field, value)) in self.fields.iter().zip(values).enumerate() {
             let value = match value {
                 Some(value) => value,
@@ -674,12 +674,12 @@ impl StructPlan {
                     PyTypeError::new_err(format!("Missing required field `{}`", field.name))
                 })?,
             };
-            r#struct::write_slot(&instance, layout.offsets[index], value);
+            runtime::write_slot(&instance, layout.offsets[index], value);
         }
         if let Some(alias) = alias {
             let _ = instance.setattr(intern!(py, "__orig_class__"), alias);
         }
-        let instance = r#struct::finish(instance, layout, false)?;
+        let instance = runtime::finish(instance, layout, false)?;
         if let Some(post_init) = post_init {
             post_init
                 .bind(py)

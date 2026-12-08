@@ -1,8 +1,9 @@
-import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Annotated, Any, ClassVar, get_args, get_origin, get_type_hints
+
+from rune.handlers import _WarningHandler
 
 try:
     from annotationlib import get_annotations
@@ -11,6 +12,7 @@ except ImportError:
 
 from rune._defaults import _DefaultFactory
 from rune._fields import _collect_field_definitions, get_namespace_annotations
+from rune._sentinel import MISSING as _MISSING
 from rune._sentinel import NODEFAULT
 from rune.fields import FieldInfo, _build_model_signature, _collect_model_fields, _is_computed_field
 from rune.rune import _struct_finalize, _StructMixin
@@ -31,7 +33,6 @@ _MODEL_FORBIDDEN_FIELD_NAMES = frozenset(
         "__rune_cached_hash__",
     }
 )
-_MISSING = object()
 _MODEL_EMPTY_DEFAULT_TYPES = (dict, list, set, bytearray)
 _MODEL_INVALID_RENAMED_CHARACTERS = frozenset(chr(code) for code in range(0x20)) | {"\\", '"'}
 _DEFAULT_MODEL_CONFIG: dict[str, Any] = {
@@ -101,6 +102,12 @@ class _ModelClassBuilder:
         )
         self.finalize_class()
         self.register_private_attributes()
+        type.__setattr__(
+            self.model_cls,
+            "__rune_class_ready__",
+            True,
+        )
+        self.run_init_subclass()
         return self.model_cls
 
     def create_root(self) -> type:
@@ -192,7 +199,12 @@ class _ModelClassBuilder:
             exclude_descriptors=True,
             allow_unresolved_classvar=True,
         )
-        self.warn_shadowed_attributes(definitions)
+        self.local_fields = tuple(definition.name for definition in definitions)
+        _WarningHandler(
+            self.name,
+            self.bases,
+            self.namespace,
+        ).warn_shadowed_attributes(definitions)
         self._validate_field_annotations(definitions)
         field_infos = _collect_model_fields(self.bases, definitions)
 
@@ -339,6 +351,9 @@ class _ModelClassBuilder:
             "__model_layout_encode_fields__": self.encode_fields,
             "__model_layout_positional__": self.positional,
             "__model_computed_fields__": tuple(dict.fromkeys(computed_fields)),
+            "__rune_class_attributes__": {},
+            "__rune_model_local_fields__": self.local_fields,
+            "__rune_class_ready__": False,
         }
         metadata["__rune_signature__"] = _build_model_signature(
             metadata["__model_fields__"],
@@ -370,22 +385,24 @@ class _ModelClassBuilder:
             MappingProxyType(private_attributes),
         )
 
-    def warn_shadowed_attributes(self, definitions: tuple[Any, ...]) -> None:
-        class_name = self.namespace.get("__qualname__", self.name)
+    def run_init_subclass(self) -> None:
+        if not self.bases:
+            return
 
-        for definition in definitions:
-            name = definition.name
+        for owner in self.bases[0].__mro__:
+            namespace = type.__getattribute__(owner, "__dict__")
+            hook = namespace.get("__rune_init_subclass__")
 
-            for base in self.bases:
-                if not hasattr(base, name):
-                    continue
+            if hook is None:
+                continue
 
-                warnings.warn(
-                    f'Field name "{name}" in "{class_name}" shadows an attribute '
-                    f'in parent "{base.__qualname__}"',
-                    UserWarning,
-                    stacklevel=4,
-                )
+            if isinstance(hook, classmethod):
+                init_subclass = hook.__get__(None, self.model_cls)
+            else:
+                init_subclass = hook
+
+            init_subclass()
+            return
 
     def _merge_config(self) -> dict[str, Any]:
         config = dict(_DEFAULT_MODEL_CONFIG)

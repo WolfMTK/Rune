@@ -493,6 +493,39 @@ class TestModel:
                 ___: int = Field(default=1)
 
 
+def test_shadow_attribute() -> None:
+    class Model(BaseModel):
+        foo: str
+
+        @classmethod
+        def __rune_init_subclass__(cls, **kwargs: Any):
+            super().__rune_init_subclass__(**kwargs)
+            for key in cls.model_fields.keys():
+                setattr(cls, key, getattr(cls, key, "") + " edited!")
+
+    class One(Model):
+        foo: str = "abc"
+
+    with pytest.warns(
+        UserWarning, match=r'"foo" in ".*Two" shadows an attribute in parent ".*One"'
+    ):
+
+        class Two(One):
+            foo: str
+
+    with pytest.warns(
+        UserWarning, match=r'"foo" in ".*Three" shadows an attribute in parent ".*One"'
+    ):
+
+        class Three(One):
+            foo: str = "xyz"
+
+    assert getattr(Model, "foo", None) is None
+    assert getattr(One, "foo", None) == " edited!"
+    assert getattr(Two, "foo", None) == " edited! edited!"
+    assert getattr(Three, "foo", None) == " edited! edited!"
+
+
 class TestModelAnnotatedFields:
     def test_field_reuse(self) -> None:
         field = Field(description="Long description")

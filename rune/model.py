@@ -2,6 +2,7 @@ from collections.abc import Mapping
 from contextvars import ContextVar
 from copy import copy, deepcopy
 from inspect import Signature
+from types import MemberDescriptorType
 from typing import (
     Annotated,
     Any,
@@ -15,6 +16,7 @@ from rune._builder import (
     _DEFAULT_MODEL_CONFIG,
     _ModelClassBuilder,
 )
+from rune._sentinel import MISSING as _MISSING
 from rune._sentinel import NODEFAULT
 from rune.exceptions import ValidationError
 from rune.fields import (
@@ -72,6 +74,7 @@ def _class_cache(cls: type, name: str) -> dict[Any, Any]:
     return cache
 
 
+# TODO: Move to the meta module and create an abstract class for typing
 class BaseModelMeta(type):
     _root: ClassVar[type]
 
@@ -95,30 +98,28 @@ class BaseModelMeta(type):
             return super().__call__(*args, **kwargs)
 
         model_fields: Mapping[str, FieldInfo] = cls.__model_fields__
+
         for name, alias in cls.__model_aliases__.items():
             if alias in kwargs:
-                value = kwargs.pop(alias)
-                kwargs.setdefault(name, value)
+                kwargs.setdefault(name, kwargs.pop(alias))
 
-        extras: dict[str, Any] = {}
-        for key in kwargs.keys() - model_fields.keys():
-            extras[key] = kwargs.pop(key)
+        extras = {key: kwargs.pop(key) for key in tuple(kwargs) if key not in model_fields}
+        arguments = dict(cls.__signature__.bind_partial(*args, **kwargs).arguments)
 
-        bound = cls.__signature__.bind_partial(*args, **kwargs)
-        arguments = dict(bound.arguments)
-
-        missing = [
-            name
+        details = [
+            {
+                "type": "missing",
+                "loc": (name,),
+                "msg": "Field required",
+                "input": arguments,
+            }
             for name, info in model_fields.items()
             if info.is_required and name not in arguments
         ]
-        if missing:
-            details = [
-                {"type": "missing", "loc": (name,), "msg": "Field required", "input": arguments}
-                for name in missing
-            ]
+
+        if details:
             raise ValidationError(
-                f"{len(missing)} validation error(s) for {cls.__name__}",
+                f"{len(details)} validation error(s) for {cls.__name__}",
                 details=details,
             )
 
@@ -127,12 +128,68 @@ class BaseModelMeta(type):
 
         if extras:
             extra_mode = cls.model_config.get("extra", "ignore") or "ignore"
+
             if extra_mode == "forbid":
-                names = ", ".join(map(repr, extras))
-                raise ValidationError(f"Extra inputs are not permitted: {names}")
+                raise ValidationError(
+                    f"Extra inputs are not permitted: {', '.join(map(repr, extras))}"
+                )
+
             if extra_mode == "allow":
                 force_setattr(instance, "__rune_extra__", extras)
+
         return instance
+
+    def __getattribute__(cls, name: str) -> Any:
+        if not type.__getattribute__(cls, "__dict__").get("__rune_class_ready__", False):
+            return super().__getattribute__(name)
+
+        mro = type.__getattribute__(cls, "__mro__")
+        value = next(
+            (
+                attributes[name]
+                for base in mro
+                if name
+                in (
+                    attributes := type.__getattribute__(base, "__dict__").get(
+                        "__rune_class_attributes__", {}
+                    )
+                )
+            ),
+            _MISSING,
+        )
+
+        if value is not _MISSING:
+            return value
+
+        if any(
+            name in type.__getattribute__(base, "__dict__").get("__rune_model_local_fields__", ())
+            for base in mro
+        ):
+            raise AttributeError(name)
+
+        return super().__getattribute__(name)
+
+    def __setattr__(cls, name: str, value: Any) -> None:
+        if not type.__getattribute__(cls, "__dict__").get(
+            "__rune_class_ready__", False
+        ) or name not in getattr(cls, "__model_fields__", ()):
+            return super().__setattr__(name, value)
+
+        if not any(
+            isinstance(namespace.get(name), MemberDescriptorType)
+            for base in type.__getattribute__(cls, "__mro__")
+            if (namespace := type.__getattribute__(base, "__dict__"))
+        ):
+            return super().__setattr__(name, value)
+
+        namespace = type.__getattribute__(cls, "__dict__")
+        class_attributes = namespace.get("__rune_class_attributes__")
+
+        if class_attributes is None:
+            class_attributes = {}
+            type.__setattr__(cls, "__rune_class_attributes__", class_attributes)
+
+        class_attributes[name] = value
 
     @property
     def model_fields(cls) -> Mapping[str, FieldInfo]:
@@ -202,6 +259,10 @@ def _merge_model_config(
 class BaseModel(_StructMixin, _StructMethods, metaclass=BaseModelMeta):
     __rune_model_root__ = True
     model_config: ClassVar[dict[str, Any]] = _DEFAULT_MODEL_CONFIG.copy()
+
+    @classmethod
+    def __rune_init_subclass__(cls, **kwargs: Any) -> None:
+        pass
 
     @property
     def model_fields_set(self) -> frozenset[str]:

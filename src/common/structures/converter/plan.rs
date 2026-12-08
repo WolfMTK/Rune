@@ -7,7 +7,7 @@ use crate::common::{
         converter::convert::ObjectConverter,
         enums::{Primitive, Shape},
         errors::Fail,
-        plan::{LiteralPlan, StructPlan, UnionPlan},
+        plan::{LiteralPlan, RecordPlan, UnionPlan},
     },
     types::{Decoded, NodeId, Outcome},
 };
@@ -33,7 +33,7 @@ fn literal_name(literal: &LiteralPlan) -> String {
     .join(" | ")
 }
 
-fn container_name(plan: &StructPlan) -> &'static str {
+fn container_name(plan: &RecordPlan) -> &'static str {
     if plan.array_like { "array" } else { "object" }
 }
 
@@ -117,7 +117,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
                 if let Some(&first) = union.tagged.first() {
                     push_unique(
                         &mut names,
-                        container_name(self.plan.struct_plan(first)).into(),
+                        container_name(self.plan.record_plan(first)).into(),
                     );
                 }
                 if union.accepts_none {
@@ -136,7 +136,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
             .to_owned(),
             Shape::Array(_) | Shape::NamedTuple(_) => "array".to_owned(),
             Shape::Dict { .. } | Shape::Frozendict { .. } => "object".to_owned(),
-            Shape::Struct(plan) => container_name(plan).to_owned(),
+            Shape::Record(plan) => container_name(plan).to_owned(),
             Shape::Custom(base) => type_name(base.bind(py))?,
             Shape::Decimal => "decimal".to_owned(),
             Shape::Date => "date".to_owned(),

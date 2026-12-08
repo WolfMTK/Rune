@@ -24,7 +24,7 @@ use crate::{
         reader::{Text, kind},
         structures::{
             layout::{ClassLayout, StructLayout, own_class_layout},
-            plan::{ArrayPlan, EnumPlan, LiteralPlan, StructPlan, TuplePlan, UnionPlan},
+            plan::{ArrayPlan, EnumPlan, LiteralPlan, RecordPlan, TuplePlan, UnionPlan},
             values::string_from_read_text,
         },
         types::{ConstraintSetId, NodeId},
@@ -133,7 +133,7 @@ pub(crate) enum Shape {
         key: NodeId,
         values: NodeId,
     },
-    Struct(Box<StructPlan>),
+    Record(Box<RecordPlan>),
     NamedTuple(TuplePlan),
     Custom(Py<PyAny>),
     Decimal,
@@ -164,7 +164,7 @@ impl Shape {
             Self::Array(array) => array.items.iter().copied().any(matches),
             Self::Dict { values, .. } | Self::Frozendict { values, .. } => matches(*values),
             Self::AbstractArray(inner) | Self::AbstractDict(inner) => matches(*inner),
-            Self::Struct(plan) => plan.fields.iter().map(|field| field.node).any(matches),
+            Self::Record(plan) => plan.fields.iter().map(|field| field.node).any(matches),
             Self::NamedTuple(plan) => plan.fields.iter().copied().any(matches),
             Self::Constrained { inner, .. } => matches(*inner),
             _ => false,
@@ -175,7 +175,7 @@ impl Shape {
         match self {
             Self::Enum(plan) => plan.has_custom_missing,
             Self::Custom(_) => has_hook,
-            Self::Struct(plan) => plan.constructor.calls_user_code(),
+            Self::Record(plan) => plan.constructor.calls_user_code(),
             Self::NamedTuple(plan) => !plan.has_generated_new,
             _ => false,
         }
@@ -196,11 +196,11 @@ impl Shape {
             Self::TimeDelta if lax => kind::NUMBER_OR_STR,
             Self::TimeDelta => kind::STR,
             Self::Array(_) | Self::AbstractArray(_) | Self::NamedTuple(_) => kind::ARRAY,
-            Self::Struct(plan) if plan.array_like => kind::ARRAY,
+            Self::Record(plan) if plan.array_like => kind::ARRAY,
             Self::Dict { .. }
             | Self::AbstractDict(_)
             | Self::Frozendict { .. }
-            | Self::Struct(_) => kind::MAP,
+            | Self::Record(_) => kind::MAP,
             Self::Constrained { accepted_kinds, .. } => *accepted_kinds,
         }
     }

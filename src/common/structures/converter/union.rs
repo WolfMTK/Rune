@@ -41,7 +41,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
                         return Ok(value);
                     }
                 }
-                Some(if self.plan.struct_plan(first).array_like {
+                Some(if self.plan.record_plan(first).array_like {
                     "array"
                 } else {
                     "object"

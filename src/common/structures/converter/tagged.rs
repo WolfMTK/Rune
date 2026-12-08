@@ -14,7 +14,7 @@ use crate::common::{
         cursor::Checkpoint,
         enums::{Constructor, PathSegment, Scalar},
         errors::Fail,
-        plan::{StructPlan, UnionPlan, short_str_eq},
+        plan::{RecordPlan, UnionPlan, short_str_eq},
     },
     types::{Decoded, FieldValues, Length, NodeId, Outcome, TagIndex},
 };
@@ -33,7 +33,7 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
         group: &TagGroup<'_, 'py>,
         found: u16,
     ) -> Outcome<Option<Bound<'py, PyAny>>> {
-        let array_like = self.plan.struct_plan(group.members[0]).array_like;
+        let array_like = self.plan.record_plan(group.members[0]).array_like;
         match (array_like, found) {
             (true, kind::ARRAY) => self.decode_tagged_array(group).map(Some),
             (false, kind::MAP) => self.decode_tagged_map(group).map(Some),
@@ -45,14 +45,14 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
         let array = self.open_array()?;
         if !self.wire.has_next_item(array.len, 0)? {
             let minimum = match group.members {
-                [member] => self.plan.struct_plan(*member).min_array_length + 1,
+                [member] => self.plan.record_plan(*member).min_array_length + 1,
                 _ => 1,
             };
             return Err(Length::at_least(minimum).violation(0));
         }
         let id = self.resolve_tag(group, || PathSegment::Index(0))?;
         let after_tag = self.wire.checkpoint();
-        let plan = self.plan.struct_plan(id);
+        let plan = self.plan.record_plan(id);
         let length = Length::at_least(plan.min_array_length + 1);
         let must_count_first = self.fields_call_user_code(id);
         let mut values: FieldValues<'py> = smallvec![None; plan.fields.len()];
@@ -86,18 +86,18 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
             }
         }
         let entries = self.index_map()?;
-        let tag_field = &self.plan.struct_plan(group.members[0]).tag_field;
+        let tag_field = &self.plan.record_plan(group.members[0]).tag_field;
         let Some((_, tag_position)) = entries.items.iter().find(|(key, _)| key == tag_field) else {
             if !group.optional_tag {
                 return Err(Fail::missing_field(tag_field));
             }
-            let plan = self.plan.struct_plan(group.members[0]);
+            let plan = self.plan.record_plan(group.members[0]);
             let values = self.entry_values(&entries, plan)?;
             return plan.instantiate(self.py, values);
         };
         self.wire.restore(entries.end.moved_to(*tag_position));
         let id = self.resolve_tag(group, || PathSegment::Key(tag_field.clone()))?;
-        let plan = self.plan.struct_plan(id);
+        let plan = self.plan.record_plan(id);
         let values = self.entry_values(&entries, plan)?;
         plan.instantiate(self.py, values)
     }
@@ -108,7 +108,7 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
         start: Checkpoint,
     ) -> Outcome<Option<Decoded<'py>>> {
         let len = self.wire.enter_map()?;
-        let tag_field = &self.plan.struct_plan(group.members[0]).tag_field;
+        let tag_field = &self.plan.record_plan(group.members[0]).tag_field;
         let mut index = 0;
         while let Some(key) = self.wire.next_key(len, index)? {
             match key {
@@ -123,7 +123,7 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
                         self.wire.restore(start);
                         (self.wire.enter_map()?, 0)
                     };
-                    let plan = self.plan.struct_plan(id);
+                    let plan = self.plan.record_plan(id);
                     if matches!(plan.constructor, Constructor::Direct { .. }) {
                         let instance = self.fill_direct(len, plan, first_index)?;
                         return Ok(Some(plan.finish_direct(self.py, instance)));
@@ -144,7 +144,7 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
         segment: impl Fn() -> PathSegment,
     ) -> Outcome<NodeId> {
         let py = self.py;
-        let first = self.plan.struct_plan(group.members[0]);
+        let first = self.plan.record_plan(group.members[0]);
         let found = self.wire.peek_kind()?;
         let (expected, fits) = if first.has_str_tag {
             ("str", found == kind::STR)
@@ -200,7 +200,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
     pub(crate) fn check_tag(
         &self,
         tag: &Bound<'py, PyAny>,
-        plan: &StructPlan,
+        plan: &RecordPlan,
         segment: PathSegment,
     ) -> Outcome<()> {
         if let Err(fail) = check_tag_type(tag, plan.has_str_tag) {
@@ -221,12 +221,12 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
         segment: PathSegment,
     ) -> Outcome<NodeId> {
         let py = self.py;
-        let first = self.plan.struct_plan(union.tagged[0]);
+        let first = self.plan.record_plan(union.tagged[0]);
         if let Err(fail) = check_tag_type(tag, first.has_str_tag) {
             return Err(fail.at(segment));
         }
         for &member in &union.tagged {
-            if let Some(expected) = &self.plan.struct_plan(member).tag
+            if let Some(expected) = &self.plan.record_plan(member).tag
                 && tag.eq(expected.bind(py))?
             {
                 return Ok(member);

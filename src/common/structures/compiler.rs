@@ -29,7 +29,7 @@ use crate::{
             layout::{StructLayout, TupleLayout, own_class_layout},
             plan::{
                 ArrayPlan, ConstraintSet, EnumPlan, FieldDecode, FieldPlan, GcMode, LiteralPlan,
-                Node, StructPlan, TuplePlan, UnionMember, UnionPlan,
+                Node, RecordPlan, TuplePlan, UnionMember, UnionPlan,
             },
         },
         types::{NodeId, RuneMap, TagIndex},
@@ -205,12 +205,10 @@ impl<'py> Compiler<'py> {
                 class: base.clone(),
                 node: id,
             };
-            return Ok(Some(Shape::Struct(Box::new(self.structure(&member)?))));
+            return Ok(Some(Shape::Record(Box::new(self.record(&member)?))));
         }
         if is_typeddict_class(base)? || is_plain_class(base)? {
-            return Ok(Some(Shape::Struct(Box::new(
-                self.plain_structure(ty, base)?,
-            ))));
+            return Ok(Some(Shape::Record(Box::new(self.plain_record(ty, base)?))));
         }
         Ok(None)
     }
@@ -424,7 +422,7 @@ impl<'py> Compiler<'py> {
         }
     }
 
-    fn structure(&mut self, member: &TaggedMember<'py>) -> PyResult<StructPlan> {
+    fn record(&mut self, member: &TaggedMember<'py>) -> PyResult<RecordPlan> {
         let ty = &member.ty;
         let layout = StructLayout::load(ty, &member.class)?;
         let tag_index = if layout.settings.tag.is_some() {
@@ -473,7 +471,7 @@ impl<'py> Compiler<'py> {
             .is_some_and(|tag| tag.bind(self.py).is_instance_of::<PyString>());
         let constructor = Constructor::detect(ty, &member.class)?;
         let gc_mode = self.gc_mode(&fields);
-        Ok(StructPlan {
+        Ok(RecordPlan {
             target: ty.clone().unbind(),
             slot_by_name,
             min_array_length,
@@ -489,11 +487,11 @@ impl<'py> Compiler<'py> {
         })
     }
 
-    fn plain_structure(
+    fn plain_record(
         &mut self,
         ty: &Bound<'py, PyAny>,
         class: &Bound<'py, PyAny>,
-    ) -> PyResult<StructPlan> {
+    ) -> PyResult<RecordPlan> {
         let cached = plain_field_cache(ty)?;
         let fields = cached
             .iter()
@@ -528,7 +526,7 @@ impl<'py> Compiler<'py> {
             }
         };
         let gc_mode = self.gc_mode(&fields);
-        Ok(StructPlan {
+        Ok(RecordPlan {
             target: ty.clone().unbind(),
             slot_by_name,
             min_array_length: 0,

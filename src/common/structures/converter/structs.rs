@@ -21,7 +21,7 @@ use crate::common::{
         cursor::Checkpoint,
         enums::{Constructor, PathSegment, Scalar, Shape},
         errors::{Fail, non_text_key},
-        plan::{FieldDecode, FieldPlan, StructPlan},
+        plan::{FieldDecode, FieldPlan, RecordPlan},
         values::string_from_read_text,
     },
     types::{Decoded, FieldValues, Length, NodeId, Outcome},
@@ -34,7 +34,7 @@ pub(crate) struct Entries<'a> {
 
 impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
     pub(super) fn decode_struct(&mut self, id: NodeId) -> Decoded<'py> {
-        let plan = self.plan.struct_plan(id);
+        let plan = self.plan.record_plan(id);
         let found = self.wire.peek_kind()?;
         if plan.tag.is_some() {
             let group = TagGroup {
@@ -56,7 +56,7 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
     }
 
     fn decode_array_struct(&mut self, id: NodeId) -> Decoded<'py> {
-        let plan = self.plan.struct_plan(id);
+        let plan = self.plan.record_plan(id);
         let mut values: FieldValues<'py> = smallvec![None; plan.fields.len()];
         let length = Length::at_least(plan.min_array_length);
         self.decode_sequence(&length, self.fields_call_user_code(id), |this, index| {
@@ -73,7 +73,7 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
     }
 
     fn decode_map_struct(&mut self, id: NodeId) -> Decoded<'py> {
-        let plan = self.plan.struct_plan(id);
+        let plan = self.plan.record_plan(id);
         let start = self.wire.checkpoint();
         if !self.fields_call_user_code(id) {
             let len = self.wire.enter_map()?;
@@ -156,7 +156,7 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
     pub(crate) fn fill_direct(
         &mut self,
         len: Option<usize>,
-        plan: &StructPlan,
+        plan: &RecordPlan,
         first_index: usize,
     ) -> Decoded<'py> {
         let Constructor::Direct { layout, class, .. } = &plan.constructor else {
@@ -194,7 +194,7 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
     pub(crate) fn fill_values(
         &mut self,
         len: Option<usize>,
-        plan: &StructPlan,
+        plan: &RecordPlan,
         first_index: usize,
     ) -> Outcome<FieldValues<'py>> {
         let mut values: FieldValues<'py> = smallvec![None; plan.fields.len()];
@@ -236,7 +236,7 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
     pub(crate) fn entry_values(
         &mut self,
         entries: &Entries<'a>,
-        plan: &StructPlan,
+        plan: &RecordPlan,
     ) -> Outcome<FieldValues<'py>> {
         let mut latest_entry: SmallVec<[Option<usize>; 16]> = smallvec![None; plan.fields.len()];
         for (entry, (key, _)) in entries.items.iter().enumerate() {
@@ -280,7 +280,7 @@ fn read_field<'py>(
     }
 }
 
-fn record_class<'py>(py: Python<'py>, plan: &StructPlan) -> PyResult<Bound<'py, PyAny>> {
+fn record_class<'py>(py: Python<'py>, plan: &RecordPlan) -> PyResult<Bound<'py, PyAny>> {
     if let Constructor::Direct { class, .. } = &plan.constructor {
         return Ok(class.bind(py).clone().into_any());
     }
@@ -312,7 +312,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
         member: NodeId,
         tag_read: bool,
     ) -> Decoded<'py> {
-        let plan = self.plan.struct_plan(self.base(member));
+        let plan = self.plan.record_plan(self.base(member));
         let leading = usize::from(plan.tag.is_some());
         let required = leading + plan.min_array_length;
         if items.len() < required {
@@ -359,17 +359,17 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
             return self.constrain(member, class.bind(py).call1((dict,))?);
         }
         if let Some(union) = self.tagged_group(id)
-            && !self.plan.struct_plan(union.tagged[0]).array_like
+            && !self.plan.record_plan(union.tagged[0]).array_like
         {
             let dict = as_dict(obj)?;
-            let tag_field = &self.plan.struct_plan(union.tagged[0]).tag_field;
+            let tag_field = &self.plan.record_plan(union.tagged[0]).tag_field;
             let Some(tag) = dict.get_item(tag_field)? else {
                 return Err(Fail::missing_field(tag_field));
             };
             let member = self.lookup_tag(union, &tag, PathSegment::Key(tag_field.clone()))?;
             return self.dict_to_struct(&dict, member, true);
         }
-        let map_struct = |shape: &Shape| matches!(shape, Shape::Struct(plan) if !plan.array_like);
+        let map_struct = |shape: &Shape| matches!(shape, Shape::Record(plan) if !plan.array_like);
         if let Some(member) = self.find(id, map_struct) {
             return self.dict_to_struct(&as_dict(obj)?, member, false);
         }
@@ -411,7 +411,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
         member: NodeId,
         tag_read: bool,
     ) -> Decoded<'py> {
-        let plan = self.plan.struct_plan(self.base(member));
+        let plan = self.plan.record_plan(self.base(member));
         let values = self.nested(|this| {
             let mut values: FieldValues<'py> = smallvec![None; plan.fields.len()];
             for (key, value) in dict.iter() {
@@ -473,7 +473,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
             };
             let from_attributes = self.from_attributes;
             let record = |shape: &Shape| {
-                matches!(shape, Shape::Struct(plan)
+                matches!(shape, Shape::Record(plan)
                     if !matches!(plan.constructor, Constructor::Dict)
                         && (from_attributes || !plan.array_like))
             };
@@ -481,9 +481,9 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
                 return self.object_to_struct(obj, member, getter, false);
             }
             if let Some(union) = self.tagged_group(id)
-                && (from_attributes || !self.plan.struct_plan(union.tagged[0]).array_like)
+                && (from_attributes || !self.plan.record_plan(union.tagged[0]).array_like)
             {
-                let tag_field = &self.plan.struct_plan(union.tagged[0]).tag_field;
+                let tag_field = &self.plan.record_plan(union.tagged[0]).tag_field;
                 let name = PyString::new(py, tag_field);
                 let Some(tag) = read_field(obj, &name, getter) else {
                     return Err(Fail::missing_field(tag_field));
@@ -502,7 +502,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
         let py = self.py;
         let matches_class = |member: NodeId| -> PyResult<bool> {
             Ok(match self.base_shape(member) {
-                Shape::Struct(plan) if !matches!(plan.constructor, Constructor::Dict) => {
+                Shape::Record(plan) if !matches!(plan.constructor, Constructor::Dict) => {
                     record_class(py, plan)?.is(class)
                 }
                 Shape::NamedTuple(tuple) => tuple.class.bind(py).is(class),
@@ -535,7 +535,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
         tag_read: bool,
     ) -> Decoded<'py> {
         let py = self.py;
-        let plan = self.plan.struct_plan(self.base(member));
+        let plan = self.plan.record_plan(self.base(member));
         if plan.tag.is_some() && !tag_read {
             let name = PyString::new(py, &plan.tag_field);
             if let Some(tag) = read_field(obj, &name, getter) {
@@ -584,7 +584,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
 
     fn mapping_to_typed_dict(&mut self, obj: &Bound<'py, PyAny>, member: NodeId) -> Decoded<'py> {
         let py = self.py;
-        let plan = self.plan.struct_plan(self.base(member));
+        let plan = self.plan.record_plan(self.base(member));
         let values = self.nested(|this| {
             let mut values = SmallVec::with_capacity(plan.fields.len());
             for field in &plan.fields {

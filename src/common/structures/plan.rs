@@ -75,9 +75,9 @@ impl Plan {
         &self.constraint_sets[id]
     }
 
-    pub(crate) fn struct_plan(&self, id: NodeId) -> &StructPlan {
+    pub(crate) fn record_plan(&self, id: NodeId) -> &RecordPlan {
         match &self.nodes[id].shape {
-            Shape::Struct(plan) => plan,
+            Shape::Record(plan) => plan,
             _ => unreachable!("tagged union members are always structs"),
         }
     }
@@ -531,7 +531,7 @@ pub(crate) enum GcMode {
     Scan,
 }
 
-pub(crate) struct StructPlan {
+pub(crate) struct RecordPlan {
     pub(crate) target: Py<PyAny>,
     pub(crate) fields: Vec<FieldPlan>,
     pub(crate) slot_by_name: RuneMap<Box<str>, usize>,
@@ -546,7 +546,7 @@ pub(crate) struct StructPlan {
     pub(crate) tag_index: Option<TagIndex>,
 }
 
-impl StructPlan {
+impl RecordPlan {
     pub(crate) fn slot_of(&self, key: &str, expected_slot: usize) -> Option<usize> {
         match self.fields.get(expected_slot) {
             Some(field) if short_str_eq(&field.name, key) => Some(expected_slot),

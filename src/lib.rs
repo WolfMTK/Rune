@@ -48,7 +48,10 @@ mod rune {
         _struct_copy, _struct_finalize, _struct_replace, _struct_values, force_setattr,
     };
     #[pymodule_export]
+    use crate::common::sentinel::{Missing, NoDefault};
+    #[pymodule_export]
     use crate::common::structures::converter::convert::convert;
+
     #[pymodule_init]
     fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
         let sys = PyModule::import(m.py(), "sys")?;
@@ -57,6 +60,15 @@ mod rune {
         modules.set_item("rune.msgpack", m.getattr("msgpack")?)?;
         m.add("_struct_lookup_cache", PyDict::new(m.py()))?;
         m.add("_StructMixin", crate::common::r#struct::mixin_type(m.py())?)?;
+        m.add(
+            "MISSING",
+            crate::common::sentinel::get_missing(m.py())?,
+        )?;
+
+        m.add(
+            "NODEFAULT",
+            crate::common::sentinel::get_nodefault(m.py())?,
+        )?;
         Ok(())
     }
 }

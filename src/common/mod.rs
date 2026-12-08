@@ -6,18 +6,19 @@ use crate::{
     exceptions::ParseError,
 };
 
-pub mod aliases;
+pub(crate) mod aliases;
 pub(crate) mod cache;
 pub(crate) mod callable;
-pub mod classes;
-pub mod defaults;
+pub(crate) mod classes;
+pub(crate) mod defaults;
 pub(crate) mod failure;
 pub(crate) mod lax;
 pub(crate) mod macros;
-pub mod naming;
+pub(crate) mod naming;
 pub(crate) mod py_typing;
 pub(crate) mod raw;
 pub(crate) mod reader;
+pub(crate) mod sentinel;
 pub(crate) mod r#struct;
 pub(crate) mod structures;
 pub(crate) mod types;

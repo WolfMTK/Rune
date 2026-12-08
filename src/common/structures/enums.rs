@@ -14,7 +14,7 @@ use pyo3::{
 
 use crate::{
     common::{
-        classes::{check_instantiable_alias, has_default_call, has_own_struct_info, struct_info},
+        classes::check_instantiable_alias,
         macros::first_matching_kind,
         py_typing::{
             abc_collection, abc_mapping, abc_mutable_mapping, abc_mutable_sequence,
@@ -23,7 +23,7 @@ use crate::{
         raw::Raw,
         reader::{Text, kind},
         structures::{
-            layout::{ClassLayout, StructLayout},
+            layout::{ClassLayout, StructLayout, own_class_layout},
             plan::{ArrayPlan, EnumPlan, LiteralPlan, StructPlan, TuplePlan, UnionPlan},
             values::string_from_read_text,
         },
@@ -326,19 +326,19 @@ impl Constructor {
         };
 
         let py = ty.py();
-
-        if !has_default_call(class)? && !has_own_struct_info(class)? {
+        let Some(layout) = own_class_layout(class)? else {
             return Ok(Self::Init);
-        }
-
-        let info = struct_info(class)?;
+        };
+        let post_init = layout
+            .get()
+            .post_init
+            .as_ref()
+            .map(|hook| hook.clone_ref(py));
         Ok(Self::Direct {
-            layout: info.get().layout.clone_ref(py),
+            layout: layout.unbind(),
             class: class.cast::<PyType>()?.clone().unbind(),
             alias,
-            post_init: class
-                .getattr_opt(intern!(py, "__post_init__"))?
-                .map(Bound::unbind),
+            post_init,
         })
     }
 
@@ -350,7 +350,6 @@ impl Constructor {
         }
     }
 }
-
 #[derive(Default)]
 pub(crate) enum DecimalFormat {
     #[default]

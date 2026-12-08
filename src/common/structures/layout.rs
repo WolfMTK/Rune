@@ -4,7 +4,7 @@ use pyo3::{
     Bound, Py, PyAny, PyResult, Python, intern,
     prelude::{PyAnyMethods, PyDictMethods, PyStringMethods},
     pyclass, pymethods,
-    types::{PyByteArray, PyDict, PyList, PySet, PyString, PyTupleMethods},
+    types::{PyByteArray, PyDict, PyList, PySet, PyString, PyTupleMethods, PyType},
 };
 
 use crate::{
@@ -19,6 +19,7 @@ use crate::{
         r#struct::{FieldDefault, StructInfo},
         structures::compiler::accepts_unset,
     },
+    constants::CLASS_LAYOUT_ATTRIBUTE,
     msgpack::structures::MsgpackWriter,
 };
 
@@ -76,6 +77,25 @@ impl ClassLayout {
             .map(|default| default.produce(py))
             .transpose()
     }
+}
+
+pub(crate) fn own_class_layout<'py>(
+    class: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, ClassLayout>>> {
+    let Ok(ty) = class.cast::<PyType>() else {
+        return Ok(None);
+    };
+    let py = ty.py();
+
+    let Some(layout) = ty.getattr_opt(intern!(py, CLASS_LAYOUT_ATTRIBUTE))? else {
+        return Ok(None);
+    };
+
+    let Ok(layout) = layout.cast_into::<ClassLayout>() else {
+        return Ok(None);
+    };
+
+    Ok((layout.get().owner == ty.as_ptr() as usize).then_some(layout))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

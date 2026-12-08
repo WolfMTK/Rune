@@ -13,7 +13,7 @@ use crate::{
     common::{
         aliases::{expand_type_alias, type_arg_or_any, typevar_bound, union_members},
         cache::{cached_tag_lookup, plain_field_cache, plain_fields},
-        classes::{class_tag, is_named_tuple_class, is_struct_class, struct_class, struct_info},
+        classes::{class_tag, is_named_tuple_class, is_struct_class, struct_class},
         py_typing::{
             any, date, datetime, decimal_type, deque, frozendict, is_annotated_origin,
             is_enum_class, is_final_origin, is_literal_origin, is_new_type, is_plain_class,
@@ -26,7 +26,7 @@ use crate::{
                 AbstractContainer, ArrayOutput, BytesType, Constraint, ConstraintSubject,
                 Constructor, Insertion, Primitive, Shape,
             },
-            layout::{StructLayout, TupleLayout},
+            layout::{StructLayout, TupleLayout, own_class_layout},
             plan::{
                 ArrayPlan, ConstraintSet, EnumPlan, FieldDecode, FieldPlan, GcMode, LiteralPlan,
                 Node, StructPlan, TuplePlan, UnionMember, UnionPlan,
@@ -432,11 +432,12 @@ impl<'py> Compiler<'py> {
         } else {
             None
         };
-        let info = struct_info(&member.class)?;
+        let class_layout = own_class_layout(&member.class)?
+            .ok_or_else(|| PyTypeError::new_err("Type has no Rune class layout"))?;
         let fields = layout
             .fields
             .into_iter()
-            .zip(&info.get().layout.get().field_defaults)
+            .zip(&class_layout.get().field_defaults)
             .map(|(field, default)| {
                 let node = self.compile(field.ty.bind(self.py))?;
                 let hint = FieldDecode::of(&self.nodes, node);

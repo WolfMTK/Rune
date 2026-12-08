@@ -22,7 +22,9 @@ use crate::{
         py_typing::{default_factory_type, nodefault},
         structures::layout::ClassLayout,
     },
-    constants::STRUCT_INFO_ATTRIBUTE as INFO_ATTRIBUTE,
+    constants::{
+        CLASS_LAYOUT_ATTRIBUTE as LAYOUT_ATTRIBUTE, STRUCT_INFO_ATTRIBUTE as INFO_ATTRIBUTE,
+    },
 };
 
 pub(crate) enum FieldDefault {
@@ -619,6 +621,7 @@ pub(crate) fn _struct_finalize<'py>(
             owner: cls.as_ptr() as usize,
         },
     )?;
+    cls.setattr(intern!(py, LAYOUT_ATTRIBUTE), layout.clone())?;
     let info = StructInfo {
         fields: fields.clone().unbind(),
         encode_fields: encode_fields.clone().unbind(),

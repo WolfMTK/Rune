@@ -1,17 +1,22 @@
 use std::sync::{Arc, OnceLock};
 
-use pyo3::{ffi, intern, prelude::{PyAnyMethods, PyDictMethods, PyStringMethods}, pyclass, pymethods, types::{PyByteArray, PyDict, PyList, PySet, PyString, PyTupleMethods, PyType}, Bound, Py, PyAny, PyResult, Python};
-use pyo3::exceptions::PyRuntimeError;
-use pyo3::prelude::PyTypeMethods;
-use pyo3::types::PyTuple;
+use pyo3::{
+    Bound, Py, PyAny, PyResult, Python,
+    exceptions::PyRuntimeError,
+    ffi, intern,
+    prelude::{PyAnyMethods, PyDictMethods, PyStringMethods, PyTypeMethods},
+    pyclass, pymethods,
+    types::{PyByteArray, PyDict, PyList, PySet, PyString, PyTuple, PyTupleMethods, PyType},
+};
+
 use crate::{
     common::{
         cache::{cached_fields, plain_fields},
         classes::{has_generated_new, struct_field_pairs, struct_info},
         py_typing::{
-            date, datetime, is_enum_class, is_literal_origin, is_type, is_union_origin,
-            resolve_generic_fields, resolve_namedtuple_fields, time, timedelta, type_args,
-            type_origin,
+            date, datetime, default_factory_type, is_enum_class, is_literal_origin, is_type,
+            is_union_origin, nodefault, resolve_generic_fields, resolve_namedtuple_fields, time,
+            timedelta, type_args, type_origin,
         },
         r#struct::StructInfo,
         structures::compiler::accepts_unset,
@@ -19,7 +24,6 @@ use crate::{
     constants::CLASS_LAYOUT_ATTRIBUTE,
     msgpack::structures::MsgpackWriter,
 };
-use crate::common::py_typing::{default_factory_type, nodefault};
 
 pub(crate) enum FieldDefault {
     Value(Py<PyAny>),
@@ -40,7 +44,6 @@ impl FieldDefault {
         }
     }
 }
-
 
 #[pyclass(frozen, module = "rune.rune", name = "_ClassLayout")]
 pub(crate) struct ClassLayout {

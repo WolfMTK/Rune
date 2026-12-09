@@ -1,9 +1,8 @@
 import re
 import warnings
 from collections.abc import Callable
-from functools import cached_property
 from types import FunctionType, ModuleType
-from typing import Annotated, Any, ClassVar, Literal
+from typing import Annotated, Any, ClassVar
 from uuid import UUID, uuid4
 
 import pytest

@@ -37,7 +37,8 @@ use crate::{
             datetime_format::TextBuf,
             enums::{BytesType, DecimalFormat, Kind, Order, Token, UuidFormat},
             layout::{
-                Field, FieldHint, Slot, StructLayout, StructSettings, is_empty_container_type, FieldDefault
+                Field, FieldDefault, FieldHint, Slot, StructLayout, StructSettings,
+                is_empty_container_type,
             },
             options::Hook,
             plan::Plan,

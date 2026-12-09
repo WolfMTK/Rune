@@ -1,5 +1,5 @@
 use pyo3::{
-    Bound, PyAny, PyResult, Python,
+    Bound, Py, PyAny, PyResult, Python,
     exceptions::PyTypeError,
     intern,
     prelude::{PyAnyMethods, PyDictMethods},
@@ -13,7 +13,7 @@ use crate::{
     common::{
         aliases::{expand_type_alias, type_arg_or_any, typevar_bound, union_members},
         cache::{cached_tag_lookup, plain_field_cache, plain_fields},
-        classes::{class_tag, is_named_tuple_class, is_struct_class, struct_class},
+        classes::{class_tag, is_named_tuple_class, is_struct_class, model_class, struct_class},
         py_typing::{
             any, date, datetime, decimal_type, deque, frozendict, is_annotated_origin,
             is_enum_class, is_final_origin, is_literal_origin, is_new_type, is_plain_class,
@@ -26,7 +26,7 @@ use crate::{
                 AbstractContainer, ArrayOutput, BytesType, Constraint, ConstraintSubject,
                 Constructor, Insertion, Primitive, Shape,
             },
-            layout::{StructLayout, TupleLayout, own_class_layout},
+            layout::{Field, ModelLayout, StructLayout, TupleLayout, own_class_layout},
             plan::{
                 ArrayPlan, ConstraintSet, EnumPlan, FieldDecode, FieldPlan, GcMode, LiteralPlan,
                 Node, RecordPlan, TuplePlan, UnionMember, UnionPlan,
@@ -199,6 +199,13 @@ impl<'py> Compiler<'py> {
         if is_named_tuple_class(base)? {
             return Ok(Some(self.named_tuple(ty, base.clone())?));
         }
+
+        if let Some(class) = model_class(ty)? {
+            return Ok(Some(Shape::Record(Box::new(
+                self.model_record(ty, &class)?,
+            ))));
+        }
+
         if is_struct_class(base)? {
             let member = TaggedMember {
                 ty: ty.clone(),
@@ -207,10 +214,82 @@ impl<'py> Compiler<'py> {
             };
             return Ok(Some(Shape::Record(Box::new(self.record(&member)?))));
         }
+
         if is_typeddict_class(base)? || is_plain_class(base)? {
             return Ok(Some(Shape::Record(Box::new(self.plain_record(ty, base)?))));
         }
+
         Ok(None)
+    }
+
+    fn record_from_fields(
+        &mut self,
+        ty: &Bound<'py, PyAny>,
+        class: &Bound<'py, PyAny>,
+        fields: Box<[Field]>,
+        tag: Option<Py<PyAny>>,
+        tag_field: String,
+        array_like: bool,
+        forbid_unknown_fields: bool,
+        tag_index: Option<TagIndex>,
+    ) -> PyResult<RecordPlan> {
+        let fields = fields
+            .into_vec()
+            .into_iter()
+            .map(|field| {
+                let node = self.compile(field.ty.bind(self.py))?;
+                let hint = FieldDecode::of(&self.nodes, node);
+
+                Ok(FieldPlan {
+                    node,
+                    hint,
+                    is_required: field.default.is_none(),
+                    default: None,
+                    name: field.name,
+                    key: field.key,
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+
+        let slot_by_name: RuneMap<Box<str>, usize> = fields
+            .iter()
+            .enumerate()
+            .map(|(slot, field)| (field.name.clone(), slot))
+            .collect();
+
+        if slot_by_name.len() != fields.len() {
+            return Err(PyTypeError::new_err(format!(
+                "{} has duplicate field names after applying `rename`",
+                type_name(ty)?
+            )));
+        }
+
+        let min_array_length = fields
+            .iter()
+            .rposition(|field| field.is_required)
+            .map_or(0, |last_required| last_required + 1);
+
+        let has_str_tag = tag
+            .as_ref()
+            .is_some_and(|tag| tag.bind(self.py).is_instance_of::<PyString>());
+
+        let constructor = Constructor::detect(ty, class)?;
+        let gc_mode = self.gc_mode(&fields);
+
+        Ok(RecordPlan {
+            target: ty.clone().unbind(),
+            slot_by_name,
+            min_array_length,
+            fields,
+            has_str_tag,
+            tag,
+            tag_field,
+            array_like,
+            forbid_unknown_fields,
+            constructor,
+            gc_mode,
+            tag_index,
+        })
     }
 
     fn builtin_shape(&self, base: &Bound<'py, PyAny>) -> PyResult<Option<Shape>> {
@@ -430,61 +509,34 @@ impl<'py> Compiler<'py> {
         } else {
             None
         };
-        let class_layout = own_class_layout(&member.class)?
-            .ok_or_else(|| PyTypeError::new_err("Type has no Rune class layout"))?;
-        let fields = layout
-            .fields
-            .into_iter()
-            .zip(&class_layout.get().field_defaults)
-            .map(|(field, default)| {
-                let node = self.compile(field.ty.bind(self.py))?;
-                let hint = FieldDecode::of(&self.nodes, node);
-                Ok(FieldPlan {
-                    node,
-                    hint,
-                    is_required: default.is_none(),
-                    default: None,
-                    name: field.name,
-                    key: field.key,
-                })
-            })
-            .collect::<PyResult<Vec<_>>>()?;
-        let slot_by_name: RuneMap<Box<str>, usize> = fields
-            .iter()
-            .enumerate()
-            .map(|(slot, field)| (field.name.clone(), slot))
-            .collect();
-        if slot_by_name.len() != fields.len() {
-            return Err(PyTypeError::new_err(format!(
-                "{} has duplicate field names after applying `rename`",
-                type_name(ty)?
-            )));
-        }
-        let min_array_length = fields
-            .iter()
-            .rposition(|field| field.is_required)
-            .map_or(0, |last_required| last_required + 1);
-        let settings = layout.settings;
-        let has_str_tag = settings
-            .tag
-            .as_ref()
-            .is_some_and(|tag| tag.bind(self.py).is_instance_of::<PyString>());
-        let constructor = Constructor::detect(ty, &member.class)?;
-        let gc_mode = self.gc_mode(&fields);
-        Ok(RecordPlan {
-            target: ty.clone().unbind(),
-            slot_by_name,
-            min_array_length,
-            fields,
-            has_str_tag,
-            tag: settings.tag,
-            tag_field: settings.tag_field,
-            array_like: settings.array_like,
-            forbid_unknown_fields: settings.forbid_unknown_fields,
-            constructor,
-            gc_mode,
+        self.record_from_fields(
+            ty,
+            &member.class,
+            layout.fields,
+            layout.settings.tag,
+            layout.settings.tag_field,
+            layout.settings.array_like,
+            layout.settings.forbid_unknown_fields,
             tag_index,
-        })
+        )
+    }
+
+    fn model_record(
+        &mut self,
+        ty: &Bound<'py, PyAny>,
+        class: &Bound<'py, PyAny>,
+    ) -> PyResult<RecordPlan> {
+        let layout = ModelLayout::load(ty, class)?;
+        self.record_from_fields(
+            ty,
+            class,
+            layout.fields,
+            layout.settings.tag,
+            layout.settings.tag_field,
+            layout.settings.array_like,
+            layout.settings.forbid_unknown_fields,
+            None,
+        )
     }
 
     fn plain_record(

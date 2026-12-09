@@ -2,7 +2,7 @@ use std::sync::{Arc, OnceLock};
 
 use pyo3::{
     Bound, Py, PyAny, PyResult, Python,
-    exceptions::PyRuntimeError,
+    exceptions::{PyRuntimeError, PyTypeError},
     ffi, intern,
     prelude::{PyAnyMethods, PyDictMethods, PyStringMethods, PyTypeMethods},
     pyclass, pymethods,
@@ -12,7 +12,9 @@ use pyo3::{
 use crate::{
     common::{
         cache::{cached_fields, plain_fields},
-        classes::{has_generated_new, struct_field_pairs, struct_info},
+        classes::{
+            has_generated_new, model_field_pairs, model_info, struct_field_pairs, struct_info,
+        },
         py_typing::{
             date, datetime, default_factory_type, is_enum_class, is_literal_origin, is_type,
             is_union_origin, nodefault, resolve_generic_fields, resolve_namedtuple_fields, time,
@@ -295,6 +297,43 @@ impl StructSettings {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ModelSettings {
+    pub(crate) tag: Option<Py<PyAny>>,
+    pub(crate) tag_field: String,
+    pub(crate) array_like: bool,
+    pub(crate) omit_defaults: bool,
+    pub(crate) forbid_unknown_fields: bool,
+}
+
+impl ModelSettings {
+    pub(crate) fn of_class(class: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let py = class.py();
+        let info = model_info(class)?;
+        let config = info.get().config.bind(py);
+
+        let tag_field = config.getattr(intern!(py, "tag_field"))?;
+
+        Ok(Self {
+            tag: if tag_field.is_none() {
+                None
+            } else {
+                Some(config.getattr(intern!(py, "tag"))?.unbind())
+            },
+            tag_field: if tag_field.is_none() {
+                String::new()
+            } else {
+                tag_field.extract()?
+            },
+            array_like: config.getattr(intern!(py, "array_like"))?.is_truthy()?,
+            omit_defaults: config.getattr(intern!(py, "omit_defaults"))?.is_truthy()?,
+            forbid_unknown_fields: config
+                .getattr(intern!(py, "forbid_unknown_fields"))?
+                .is_truthy()?,
+        })
+    }
+}
+
 pub(crate) type ListPlans = Vec<(usize, Arc<StructLayout>)>;
 
 pub(crate) struct Slot {
@@ -502,6 +541,117 @@ impl StructLayout {
         self.fields.iter().any(|field| &*field.name == name)
     }
 }
+
+pub(crate) struct ModelLayout {
+    pub(crate) fields: Box<[Field]>,
+    pub(crate) settings: ModelSettings,
+    pub(crate) has_unset_fields: bool,
+    pub(crate) slots: Option<Box<[Slot]>>,
+    pub(crate) tag_key_plain: bool,
+    pub(crate) json_prefix: Option<Box<[u8]>>,
+    pub(crate) binary_tag: Option<Box<[u8]>>,
+}
+
+impl ModelLayout {
+    pub(crate) fn load(ty: &Bound<'_, PyAny>, class: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let py = ty.py();
+        let mut fields: Vec<Field> = if class.is(ty) {
+            model_field_pairs(ty, class)?
+                .try_iter()?
+                .map(|pair| {
+                    let (key, field_ty) = pair?.extract()?;
+                    Field::new(key, field_ty)
+                })
+                .collect::<PyResult<_>>()?
+        } else {
+            cached_fields(ty, resolve_generic_fields(py)?, "Model")?
+        };
+        let settings = ModelSettings::of_class(class)?;
+        let class_layout = own_class_layout(class)?
+            .ok_or_else(|| PyTypeError::new_err("Model has no Rune class layout"))?;
+        let runtime_layout = class_layout.get();
+
+        for (field, name) in fields.iter_mut().zip(&runtime_layout.encode_names) {
+            field.set_name(name.bind(py).to_str()?);
+        }
+
+        for (field, default) in fields.iter_mut().zip(&runtime_layout.field_defaults) {
+            field.set_default(py, default.as_ref());
+        }
+
+        let slots = if runtime_layout.owner == ty.as_ptr() as usize {
+            Some(
+                runtime_layout
+                    .offsets
+                    .iter()
+                    .zip(&fields)
+                    .map(|(offset, field)| Slot::new(py, field, *offset))
+                    .collect::<PyResult<Box<[_]>>>()?,
+            )
+        } else {
+            None
+        };
+
+        let binary_tag = match &settings.tag {
+            Some(tag) if tag.bind(py).is_exact_instance_of::<PyString>() => Some(
+                MsgpackWriter::encoded_string(tag.bind(py).cast::<PyString>()?.to_str()?),
+            ),
+            _ => None,
+        };
+
+        let json_prefix = model_json_prefix(py, &settings)?;
+        let has_unset_fields = fields.iter().any(|field| field.accepts_unset);
+        let tag_key_plain = settings.tag.is_some() && is_plain_key(&settings.tag_field);
+        Ok(Self {
+            fields: fields.into_boxed_slice(),
+            settings,
+            has_unset_fields,
+            slots,
+            tag_key_plain,
+            json_prefix,
+            binary_tag,
+        })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.fields.len() + usize::from(self.settings.tag.is_some())
+    }
+
+    pub(crate) fn has_field(&self, name: &str) -> bool {
+        self.fields.iter().any(|field| &*field.name == name)
+    }
+}
+
+fn model_json_prefix(py: Python<'_>, settings: &ModelSettings) -> PyResult<Option<Box<[u8]>>> {
+    if settings.array_like || !is_plain_key(&settings.tag_field) {
+        return Ok(None);
+    }
+
+    let Some(tag) = &settings.tag else {
+        return Ok(None);
+    };
+    let tag = tag.bind(py);
+    let Ok(tag) = tag.cast::<PyString>() else {
+        return Ok(None);
+    };
+
+    let tag = tag.to_str()?;
+
+    if !is_plain_key(tag) {
+        return Ok(None);
+    }
+
+    let field = settings.tag_field.as_bytes();
+    let mut prefix = Vec::with_capacity(field.len() + tag.len() + 5);
+    prefix.push(b'{');
+    prefix.push(b'"');
+    prefix.extend_from_slice(field);
+    prefix.extend_from_slice(b"\":\"");
+    prefix.extend_from_slice(tag.as_bytes());
+    prefix.push(b'"');
+    Ok(Some(prefix.into_boxed_slice()))
+}
+
 pub(crate) struct TupleLayout {
     pub(crate) fields: Vec<Field>,
     pub(crate) required_count: usize,

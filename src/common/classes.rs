@@ -5,7 +5,7 @@ use pyo3::{
     exceptions::PyValueError,
     intern,
     prelude::PyAnyMethods,
-    types::{PyTuple, PyTupleMethods, PyType, PyTypeMethods},
+    types::{PyList, PyString, PyTuple, PyTupleMethods, PyType, PyTypeMethods},
 };
 
 use crate::{
@@ -117,12 +117,24 @@ pub(crate) fn model_field_pairs<'py>(
     class: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = ty.py();
-    let info = model_info(class)?;
 
     if class.is(ty) {
-        return info
+        let info = model_info(class)?;
+        let model_fields = class.getattr(intern!(py, "__model_fields__"))?;
+        let pairs = info
             .get()
-            .field_types(py, || struct_field_types(py)?.call1((class,)));
+            .fields
+            .bind(py)
+            .iter()
+            .map(|name| {
+                let name = name.cast_into::<PyString>()?;
+                let field_info = model_fields.get_item(&name)?;
+                let annotation = field_info.getattr(intern!(py, "annotation"))?;
+
+                Ok(PyTuple::new(py, [name.into_any(), annotation])?.into_any())
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        return Ok(PyList::new(py, pairs)?.into_any());
     }
 
     resolve_generic_fields(py)?.call1((ty,))

@@ -20,6 +20,7 @@ format_bindings!(
 
 use pyo3::{PyErr, ffi, types::PyString};
 
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn json_string<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyString>> {
     if data.is_ascii() {
         let string = unsafe {

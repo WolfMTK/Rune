@@ -553,6 +553,7 @@ impl TupleLayout {
     }
 }
 
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn member_offset(ty: &Bound<'_, PyType>, name: &Bound<'_, PyString>) -> PyResult<isize> {
     let py = ty.py();
     for base in ty.mro().iter() {

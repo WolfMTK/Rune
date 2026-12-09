@@ -39,10 +39,6 @@ impl ModelInfo {
 }
 
 impl ModelInfo {
-    pub(crate) fn len(&self) -> usize {
-        self.layout.get().len()
-    }
-
     pub(crate) fn field_types<'py>(
         &self,
         py: Python<'py>,

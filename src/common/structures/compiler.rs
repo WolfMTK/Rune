@@ -219,6 +219,7 @@ impl<'py> Compiler<'py> {
         Ok(None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_from_fields(
         &mut self,
         ty: &Bound<'py, PyAny>,

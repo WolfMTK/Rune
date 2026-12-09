@@ -193,8 +193,6 @@ pub(crate) fn _struct_finalize<'py>(
     let py = cls.py();
     let layout = finalize_class_layout(cls, fields, encode_fields, defaults, keyword_only)?;
     let tag_field = config.getattr(intern!(py, "tag_field"))?;
-    let gc = flag(config, intern!(py, "gc"))?;
-    let frozen = flag(config, intern!(py, "frozen"))?;
     let info = StructInfo {
         fields: fields.clone().unbind(),
         encode_fields: encode_fields.clone().unbind(),
@@ -214,32 +212,7 @@ pub(crate) fn _struct_finalize<'py>(
         forbid_unknown_fields: flag(config, intern!(py, "forbid_unknown_fields"))?,
     };
     cls.setattr(intern!(py, INFO_ATTRIBUTE), Bound::new(py, info)?)?;
-    let pointer = cls.as_type_ptr();
-
-    unsafe {
-        (*pointer).tp_vectorcall = Some(struct_vectorcall);
-
-        if let (Some(current), Some(base)) = ((*pointer).tp_new, ffi::PyBaseObject_Type.tp_new)
-            && ptr::fn_addr_eq(current, base)
-        {
-            (*pointer).tp_new = Some(struct_new);
-        }
-
-        if !gc {
-            let flags = (&raw mut (*pointer).tp_flags).cast::<c_ulong>();
-            *flags &= !ffi::Py_TPFLAGS_HAVE_GC;
-
-            (*pointer).tp_dealloc = Some(crate::common::runtime::nogc_dealloc);
-            (*pointer).tp_free = Some(ffi::PyObject_Free);
-        }
-
-        if frozen {
-            (*pointer).tp_setattro = Some(frozen_setattro);
-        }
-
-        ffi::PyType_Modified(pointer);
-    }
-
+    finalize_runtime_type(cls, config)?;
     Ok(())
 }
 
@@ -330,5 +303,52 @@ pub(crate) fn force_setattr(
         return Err(PyErr::fetch(object.py()));
     }
     track_if_needed(object.as_ptr(), value.as_ptr());
+    Ok(())
+}
+
+fn finalize_runtime_type(cls: &Bound<'_, PyType>, config: &Bound<'_, PyAny>) -> PyResult<()> {
+    let py = cls.py();
+    let gc = flag(config, intern!(py, "gc"))?;
+    let frozen = flag(config, intern!(py, "frozen"))?;
+    let pointer = cls.as_type_ptr();
+
+    unsafe {
+        (*pointer).tp_vectorcall = Some(struct_vectorcall);
+
+        if let (Some(current), Some(base)) = ((*pointer).tp_new, ffi::PyBaseObject_Type.tp_new)
+            && ptr::fn_addr_eq(current, base)
+        {
+            (*pointer).tp_new = Some(struct_new);
+        }
+
+        if !gc {
+            let flags = (&raw mut (*pointer).tp_flags).cast::<c_ulong>();
+            *flags &= !ffi::Py_TPFLAGS_HAVE_GC;
+
+            (*pointer).tp_dealloc = Some(crate::common::runtime::nogc_dealloc);
+            (*pointer).tp_free = Some(ffi::PyObject_Free);
+        }
+
+        if frozen {
+            (*pointer).tp_setattro = Some(frozen_setattro);
+        }
+
+        ffi::PyType_Modified(pointer);
+    }
+
+    Ok(())
+}
+
+#[pyfunction]
+pub(crate) fn _model_finalize<'py>(
+    cls: &Bound<'py, PyType>,
+    fields: &Bound<'py, PyTuple>,
+    encode_fields: &Bound<'py, PyTuple>,
+    defaults: &Bound<'py, PyTuple>,
+    keyword_only: usize,
+    config: &Bound<'py, PyAny>,
+) -> PyResult<()> {
+    finalize_class_layout(cls, fields, encode_fields, defaults, keyword_only)?;
+    finalize_runtime_type(cls, config)?;
     Ok(())
 }

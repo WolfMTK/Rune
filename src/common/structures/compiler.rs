@@ -13,7 +13,7 @@ use crate::{
     common::{
         aliases::{expand_type_alias, type_arg_or_any, typevar_bound, union_members},
         cache::{cached_tag_lookup, plain_field_cache, plain_fields},
-        classes::{class_tag, is_named_tuple_class, is_struct_class, model_class, struct_class},
+        classes::{class_tag, is_model_class, is_named_tuple_class, is_struct_class, record_class},
         py_typing::{
             any, date, datetime, decimal_type, deque, frozendict, is_annotated_origin,
             is_enum_class, is_final_origin, is_literal_origin, is_new_type, is_plain_class,
@@ -26,7 +26,7 @@ use crate::{
                 AbstractContainer, ArrayOutput, BytesType, Constraint, ConstraintSubject,
                 Constructor, Insertion, Primitive, Shape,
             },
-            layout::{Field, ModelLayout, StructLayout, TupleLayout},
+            layout::{Field, RecordLayout, RecordSettings, TupleLayout, own_class_layout},
             plan::{
                 ArrayPlan, ConstraintSet, EnumPlan, FieldDecode, FieldPlan, GcMode, LiteralPlan,
                 Node, RecordPlan, TuplePlan, UnionMember, UnionPlan,
@@ -200,19 +200,16 @@ impl<'py> Compiler<'py> {
             return Ok(Some(self.named_tuple(ty, base.clone())?));
         }
 
-        if let Some(class) = model_class(ty)? {
-            return Ok(Some(Shape::Record(Box::new(
-                self.model_record(ty, &class)?,
-            ))));
-        }
-
-        if is_struct_class(base)? {
+        let is_model = is_model_class(base)?;
+        if is_model || is_struct_class(base)? {
             let member = TaggedMember {
                 ty: ty.clone(),
                 class: base.clone(),
                 node: id,
             };
-            return Ok(Some(Shape::Record(Box::new(self.record(&member)?))));
+            let mut plan = self.record(&member)?;
+            plan.is_model = is_model;
+            return Ok(Some(Shape::Record(Box::new(plan))));
         }
 
         if is_typeddict_class(base)? || is_plain_class(base)? {
@@ -277,6 +274,7 @@ impl<'py> Compiler<'py> {
         let gc_mode = self.gc_mode(&fields);
 
         Ok(RecordPlan {
+            is_model: false,
             target: ty.clone().unbind(),
             slot_by_name,
             min_array_length,
@@ -503,9 +501,9 @@ impl<'py> Compiler<'py> {
 
     fn record(&mut self, member: &TaggedMember<'py>) -> PyResult<RecordPlan> {
         let ty = &member.ty;
-        let layout = StructLayout::load(ty, &member.class)?;
+        let layout = RecordLayout::load(ty, &member.class)?;
         let tag_index = if layout.settings.tag.is_some() {
-            self.build_tag_index_impl(std::slice::from_ref(member), &layout)?
+            self.build_tag_index(std::slice::from_ref(member))?
         } else {
             None
         };
@@ -518,24 +516,6 @@ impl<'py> Compiler<'py> {
             layout.settings.array_like,
             layout.settings.forbid_unknown_fields,
             tag_index,
-        )
-    }
-
-    fn model_record(
-        &mut self,
-        ty: &Bound<'py, PyAny>,
-        class: &Bound<'py, PyAny>,
-    ) -> PyResult<RecordPlan> {
-        let layout = ModelLayout::load(ty, class)?;
-        self.record_from_fields(
-            ty,
-            class,
-            layout.fields,
-            layout.settings.tag,
-            layout.settings.tag_field,
-            layout.settings.array_like,
-            layout.settings.forbid_unknown_fields,
-            None,
         )
     }
 
@@ -579,6 +559,7 @@ impl<'py> Compiler<'py> {
         };
         let gc_mode = self.gc_mode(&fields);
         Ok(RecordPlan {
+            is_model: false,
             target: ty.clone().unbind(),
             slot_by_name,
             min_array_length: 0,
@@ -653,7 +634,7 @@ impl<'py> Compiler<'py> {
         }
 
         args.into_iter().try_for_each(|arg| -> PyResult<()> {
-            if let Some(class) = struct_class(&arg)?
+            if let Some(class) = record_class(&arg)?
                 && class_tag(&class)?.is_some()
             {
                 tagged.push((arg, class));
@@ -712,51 +693,31 @@ impl<'py> Compiler<'py> {
             return Ok(None);
         };
 
-        let first_layout = StructLayout::load(&first_member.ty, &first_member.class)?;
-        self.build_tag_index_impl(members, &first_layout)
-    }
-
-    fn build_tag_index_impl(
-        &self,
-        members: &[TaggedMember<'py>],
-        first_layout: &StructLayout,
-    ) -> PyResult<Option<TagIndex>> {
-        let Some((first_member, remaining)) = members.split_first() else {
-            return Ok(None);
-        };
-
-        let first = &first_layout.settings;
+        let first = RecordSettings::of_class(&first_member.class)?;
         let mut index = TagIndex::default();
-
-        let mut insert = |layout: &StructLayout, member: &TaggedMember<'py>| -> PyResult<bool> {
-            let Some(tag) = &layout.settings.tag else {
-                return Ok(false);
+        for member in members {
+            let settings = RecordSettings::of_class(&member.class)?;
+            let Some(tag) = settings.tag else {
+                return Ok(None);
             };
-
-            if layout.settings.array_like != first.array_like
-                || layout.settings.tag_field != first.tag_field
-                || layout.has_field(&first.tag_field)
+            let Some(layout) = own_class_layout(&member.class)? else {
+                return Ok(None);
+            };
+            if settings.array_like != first.array_like
+                || settings.tag_field != first.tag_field
+                || layout.get().encode_names.iter().any(|name| {
+                    name.bind(self.py)
+                        .to_str()
+                        .is_ok_and(|name| name == first.tag_field)
+                })
+                || !matches!(
+                    index.insert(tag.bind(self.py), member.node)?,
+                    Insertion::Added
+                )
             {
-                return Ok(false);
-            }
-
-            match index.insert(tag.bind(self.py), member.node)? {
-                Insertion::Added => Ok(true),
-                Insertion::Duplicate | Insertion::Unsupported => Ok(false),
-            }
-        };
-
-        if !insert(first_layout, first_member)? {
-            return Ok(None);
-        }
-
-        for member in remaining {
-            let layout = StructLayout::load(&member.ty, &member.class)?;
-            if !insert(&layout, member)? {
                 return Ok(None);
             }
         }
-
         Ok(Some(index.finish()))
     }
 

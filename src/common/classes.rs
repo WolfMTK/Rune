@@ -5,7 +5,7 @@ use pyo3::{
     exceptions::PyValueError,
     intern,
     prelude::PyAnyMethods,
-    types::{PyList, PyString, PyTuple, PyTupleMethods, PyType, PyTypeMethods},
+    types::{PyTuple, PyTupleMethods, PyType, PyTypeMethods},
 };
 
 use crate::{
@@ -54,9 +54,9 @@ pub(crate) fn is_named_tuple_class(candidate: &Bound<'_, PyAny>) -> PyResult<boo
     Ok(fields.is_instance_of::<PyTuple>() && candidate.hasattr(intern!(py, "_field_defaults"))?)
 }
 
-pub(crate) fn struct_class<'py>(ty: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+pub(crate) fn record_class<'py>(ty: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
     let candidate = origin_or_self(ty)?;
-    Ok(is_struct_class(&candidate)?.then_some(candidate))
+    Ok((is_struct_class(&candidate)? || is_model_class(&candidate)?).then_some(candidate))
 }
 
 pub(crate) fn struct_info<'py>(class: &Bound<'py, PyAny>) -> PyResult<Bound<'py, StructInfo>> {
@@ -94,12 +94,6 @@ pub(crate) fn is_model_class(candidate: &Bound<'_, PyAny>) -> PyResult<bool> {
         .is_some_and(|info| info.is_instance_of::<ModelInfo>()))
 }
 
-pub(crate) fn model_class<'py>(ty: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let candidate = origin_or_self(ty)?;
-
-    Ok(is_model_class(&candidate)?.then_some(candidate))
-}
-
 pub(crate) fn model_info<'py>(class: &Bound<'py, PyAny>) -> PyResult<Bound<'py, ModelInfo>> {
     let info = match class.cast::<PyType>() {
         Ok(ty) => own_model_info(ty)?,
@@ -120,33 +114,20 @@ pub(crate) fn model_field_pairs<'py>(
 
     if class.is(ty) {
         let info = model_info(class)?;
-        let model_fields = class.getattr(intern!(py, "__model_fields__"))?;
-        let pairs = info
-            .get()
-            .fields
-            .bind(py)
-            .iter()
-            .map(|name| {
-                let name = name.cast_into::<PyString>()?;
-                let field_info = model_fields.get_item(&name)?;
-                let annotation = field_info.getattr(intern!(py, "annotation"))?;
-
-                Ok(PyTuple::new(py, [name.into_any(), annotation])?.into_any())
-            })
-            .collect::<PyResult<Vec<_>>>()?;
-        return Ok(PyList::new(py, pairs)?.into_any());
+        return info.get().field_types(py, || {
+            class.call_method0(intern!(py, "__rune_field_types__"))
+        });
     }
 
     resolve_generic_fields(py)?.call1((ty,))
 }
 
 pub(crate) fn class_tag<'py>(class: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let info = struct_info(class)?;
-    Ok(info
-        .get()
-        .tag
-        .as_ref()
-        .map(|tag| tag.bind(class.py()).clone()))
+    Ok(
+        crate::common::structures::layout::RecordSettings::of_class(class)?
+            .tag
+            .map(|tag| tag.into_bound(class.py())),
+    )
 }
 
 pub(crate) fn struct_field_pairs<'py>(

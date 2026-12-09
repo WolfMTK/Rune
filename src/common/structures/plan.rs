@@ -15,7 +15,7 @@ use crate::{
     common::{
         aliases::type_arg_or_any,
         cache::{enum_cache, literal_cache},
-        classes::{is_named_tuple_class, struct_class},
+        classes::{is_named_tuple_class, record_class},
         defaults::plain_default,
         py_typing::{
             date, datetime, decimal_type, deque, enum_type, frozendict, is_annotated_origin,
@@ -32,7 +32,7 @@ use crate::{
                 Insertion, Primitive, Scalar, Shape, UnionKind,
             },
             errors::Fail,
-            layout::StructSettings,
+            layout::RecordSettings,
         },
         types::{
             ConstraintSetId, Decoded, FieldValues, Length, NodeId, Outcome, RuneMap, TagIndex,
@@ -532,6 +532,7 @@ pub(crate) enum GcMode {
 }
 
 pub(crate) struct RecordPlan {
+    pub(crate) is_model: bool,
     pub(crate) target: Py<PyAny>,
     pub(crate) fields: Vec<FieldPlan>,
     pub(crate) slot_by_name: RuneMap<Box<str>, usize>,
@@ -839,8 +840,8 @@ pub(crate) fn union_kind(ty: &Bound<'_, PyAny>) -> PyResult<UnionKind> {
         };
     } else if is_new_type(ty)? {
         return union_kind(&new_type_supertype(ty)?);
-    } else if let Some(class) = struct_class(ty)? {
-        return Ok(if StructSettings::of_class(&class)?.array_like {
+    } else if let Some(class) = record_class(ty)? {
+        return Ok(if RecordSettings::of_class(&class)?.array_like {
             Array
         } else {
             Dict

@@ -108,9 +108,15 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
                 let text = self.wire.read_string()?;
                 Ok(string_from_read_text(self.py, &text)?.into_any())
             }
-            FieldDecode::Int if !self.plan.lax => {
+            FieldDecode::Int => {
                 if let Some(scalar) = self.wire.read_integer()? {
                     return match scalar {
+                        Scalar::Float(_) if self.plan.lax => crate::common::lax::primitive(
+                            self.py,
+                            crate::common::structures::enums::Primitive::Int,
+                            &scalar,
+                        )?
+                        .ok_or_else(|| Fail::mismatch("int", "float")),
                         Scalar::Float(_) => Err(Fail::mismatch("int", "float")),
                         _ => Ok(scalar.to_py_checked(self.py)?),
                     };
@@ -369,7 +375,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
             let member = self.lookup_tag(union, &tag, PathSegment::Key(tag_field.clone()))?;
             return self.dict_to_struct(&dict, member, true);
         }
-        let map_struct = |shape: &Shape| matches!(shape, Shape::Record(plan) if !plan.array_like);
+        let map_struct = |shape: &Shape| matches!(shape, Shape::Record(plan) if !plan.array_like || plan.is_model);
         if let Some(member) = self.find(id, map_struct) {
             return self.dict_to_struct(&as_dict(obj)?, member, false);
         }
@@ -397,7 +403,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
                     .map_err(|fail| fail.at(PathSegment::DictKey))?;
                 let converted_value = this
                     .convert(&item_value, values)
-                    .map_err(|fail| fail.at(PathSegment::Ellipsis))?;
+                    .map_err(|fail| fail.at(PathSegment::MappingKey(item_key.clone().unbind())))?;
                 out.set_item(converted_key, converted_value)?;
             }
             Ok(())
@@ -412,6 +418,21 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
         tag_read: bool,
     ) -> Decoded<'py> {
         let plan = self.plan.record_plan(self.base(member));
+        let py = self.py;
+        let prepared = if plan.is_model {
+            let class = record_class(py, plan)?;
+            let (record, fields, extras): (
+                Bound<'py, PyDict>,
+                Bound<'py, PyAny>,
+                Bound<'py, PyDict>,
+            ) = class
+                .call_method1(intern!(py, "__rune_prepare_input__"), (dict,))?
+                .extract()?;
+            Some((class, record, fields, extras))
+        } else {
+            None
+        };
+        let dict = prepared.as_ref().map_or(dict, |(_, record, _, _)| record);
         let values = self.nested(|this| {
             let mut values: FieldValues<'py> = smallvec![None; plan.fields.len()];
             for (key, value) in dict.iter() {
@@ -443,6 +464,17 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
             return Err(Fail::missing_field(&field.name));
         }
         let value = plan.instantiate(self.py, values)?;
+        if let Some((class, _, fields, extras)) = prepared {
+            let state = value.getattr(intern!(py, "__dict__"))?;
+            state.set_item(intern!(py, "__rune_fields_set__"), fields)?;
+            if !extras.is_empty() {
+                state.set_item(intern!(py, "__rune_extra__"), extras)?;
+            }
+            class.call_method1(
+                intern!(py, "__rune_validate_fields__"),
+                (&value, self.strict),
+            )?;
+        }
         self.constrain(member, value)
     }
 

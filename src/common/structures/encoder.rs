@@ -32,12 +32,11 @@ use crate::{
         raw::{Raw, buffer_bytes},
         recursion_limit,
         runtime::borrow_slot,
-        r#struct::StructInfo,
         structures::{
             datetime_format::TextBuf,
             enums::{BytesType, DecimalFormat, Kind, Order, Token, UuidFormat},
             layout::{
-                Field, FieldDefault, FieldHint, ModelLayout, Slot, StructLayout, StructSettings,
+                ClassLayout, Field, FieldDefault, FieldHint, RecordLayout, RecordSettings, Slot,
                 is_empty_container_type,
             },
             options::Hook,
@@ -58,12 +57,7 @@ use crate::{
 const KIND_CACHE_SIZE: usize = 8;
 const LAYOUT_CACHE_SIZE: usize = 256;
 
-pub(crate) enum CachedLayout {
-    Struct(Arc<StructLayout>),
-    Model(Arc<ModelLayout>),
-}
-
-pub(crate) type LayoutCache = Mutex<RuneMap<usize, (Py<PyType>, CachedLayout)>>;
+pub(crate) type LayoutCache = Mutex<RuneMap<usize, (Py<PyType>, Arc<RecordLayout>)>>;
 type KindCache<'py> = SmallVec<[(usize, Bound<'py, PyType>, Kind); 8]>;
 type EnumCache<'py> = SmallVec<[(usize, Bound<'py, PyAny>, Bound<'py, PyAny>); 4]>;
 
@@ -120,9 +114,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
             kind
         } else if is_enum_class(&ty)? {
             Kind::Enum
-        } else if is_model_class(&ty)? {
-            Kind::Model(self.cached_model_layout(&ty)?)
-        } else if is_struct_class(&ty)? {
+        } else if is_model_class(&ty)? || is_struct_class(&ty)? {
             Kind::Struct(self.cached_layout(&ty, false)?)
         } else if is_plain_class(&ty)? {
             Kind::Struct(self.cached_layout(&ty, true)?)
@@ -142,23 +134,23 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
         Ok(kind)
     }
 
-    fn cached_layout(&self, ty: &Bound<'py, PyType>, plain: bool) -> PyResult<Arc<StructLayout>> {
+    fn cached_layout(&self, ty: &Bound<'py, PyType>, plain: bool) -> PyResult<Arc<RecordLayout>> {
         let key = ty.as_ptr() as usize;
 
-        if let Some((_, CachedLayout::Struct(layout))) = self.layouts.lock().get(&key) {
+        if let Some((_, layout)) = self.layouts.lock().get(&key) {
             return Ok(layout.clone());
         }
 
         let layout = Arc::new(if plain {
-            StructLayout::load_plain(ty)?
+            RecordLayout::load_plain(ty)?
         } else {
-            StructLayout::load(ty, ty)?
+            RecordLayout::load(ty, ty)?
         });
 
         let evicted = {
             let mut layouts = self.layouts.lock();
 
-            if let Some((_, CachedLayout::Struct(cached))) = layouts.get(&key) {
+            if let Some((_, cached)) = layouts.get(&key) {
                 return Ok(cached.clone());
             }
 
@@ -172,45 +164,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
                 None
             };
 
-            layouts.insert(
-                key,
-                (ty.clone().unbind(), CachedLayout::Struct(layout.clone())),
-            );
-            evicted
-        };
-        drop(evicted);
-        Ok(layout)
-    }
-
-    fn cached_model_layout(&self, ty: &Bound<'py, PyType>) -> PyResult<Arc<ModelLayout>> {
-        let key = ty.as_ptr() as usize;
-
-        if let Some((_, CachedLayout::Model(layout))) = self.layouts.lock().get(&key) {
-            return Ok(layout.clone());
-        }
-
-        let layout = Arc::new(ModelLayout::load(ty, ty)?);
-        let evicted = {
-            let mut layouts = self.layouts.lock();
-
-            if let Some((_, CachedLayout::Model(cached))) = layouts.get(&key) {
-                return Ok(cached.clone());
-            }
-
-            let evicted = if layouts.len() >= LAYOUT_CACHE_SIZE {
-                layouts
-                    .keys()
-                    .next()
-                    .copied()
-                    .and_then(|key| layouts.remove(&key))
-            } else {
-                None
-            };
-
-            layouts.insert(
-                key,
-                (ty.clone().unbind(), CachedLayout::Model(layout.clone())),
-            );
+            layouts.insert(key, (ty.clone().unbind(), layout.clone()));
             evicted
         };
         drop(evicted);
@@ -295,7 +249,6 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
             Kind::Set => return self.encode_items(obj.cast::<PySet>()?.iter()),
             Kind::FrozenSet => return self.encode_items(obj.cast::<PyFrozenSet>()?.iter()),
             Kind::Struct(layout) => return self.encode_struct(obj, &layout),
-            Kind::Model(layout) => return self.encode_model(obj, &layout),
             Kind::Uncommon => return self.encode_uncommon(obj),
             Kind::Unknown => return self.encode_with_hook(obj),
         }
@@ -676,7 +629,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
     }
 
     #[inline(never)]
-    fn encode_plain(&mut self, obj: &Bound<'py, PyAny>, layout: &StructLayout) -> PyResult<()> {
+    fn encode_plain(&mut self, obj: &Bound<'py, PyAny>, layout: &RecordLayout) -> PyResult<()> {
         let settings = &layout.settings;
         if settings.omit_defaults
             || layout.has_unset_fields
@@ -708,7 +661,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
     }
 
     #[inline(always)]
-    fn encode_struct(&mut self, obj: &Bound<'py, PyAny>, layout: &StructLayout) -> PyResult<()> {
+    fn encode_struct(&mut self, obj: &Bound<'py, PyAny>, layout: &RecordLayout) -> PyResult<()> {
         let py = obj.py();
         let settings = &layout.settings;
         if layout.may_miss_attributes {
@@ -751,7 +704,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
     fn encode_struct_slots(
         &mut self,
         obj: &Bound<'py, PyAny>,
-        layout: &StructLayout,
+        layout: &RecordLayout,
         slots: &[Slot],
     ) -> PyResult<()> {
         if W::STREAMING
@@ -781,7 +734,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
     fn encode_struct_slot_fields(
         &mut self,
         obj: &Bound<'py, PyAny>,
-        layout: &StructLayout,
+        layout: &RecordLayout,
         slots: &[Slot],
         encode_tag: bool,
     ) -> PyResult<usize> {
@@ -863,14 +816,14 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
         &mut self,
         py: Python<'py>,
         slot: &Slot,
-    ) -> PyResult<Vec<(usize, Arc<StructLayout>)>> {
+    ) -> PyResult<Vec<(usize, Arc<RecordLayout>)>> {
         let Some(annotation) = &slot.list_annotation else {
             return Ok(Vec::new());
         };
         let mut plans = Vec::new();
         if let Some(args) = type_args(annotation.bind(py))? {
             for ty in args.iter_borrowed() {
-                if !is_struct_class(&ty)? {
+                if !is_struct_class(&ty)? && !is_model_class(&ty)? {
                     continue;
                 }
                 let ty = ty.to_owned();
@@ -936,7 +889,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
 
     fn is_omitted_slot_field(
         &self,
-        settings: &StructSettings,
+        settings: &RecordSettings,
         slot: &Slot,
         value: &Bound<'py, PyAny>,
     ) -> PyResult<bool> {
@@ -978,7 +931,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
     fn encode_struct_filtered(
         &mut self,
         obj: &Bound<'py, PyAny>,
-        layout: &StructLayout,
+        layout: &RecordLayout,
     ) -> PyResult<()> {
         let py = obj.py();
         let class = obj.get_type().into_any();
@@ -995,7 +948,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
             };
             let info = layout
                 .settings
-                .info
+                .layout
                 .as_ref()
                 .filter(|_| own_fields.is_none());
             if !is_omitted_field(
@@ -1016,40 +969,6 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
                 encoder.writer.write_key(Token::Str(name));
                 encoder.encode(&value)?;
             }
-            Ok(())
-        })
-    }
-
-    #[inline(always)]
-    fn encode_model(&mut self, obj: &Bound<'py, PyAny>, layout: &ModelLayout) -> PyResult<()> {
-        let py = obj.py();
-        let settings = &layout.settings;
-
-        let start = if settings.array_like {
-            Token::ArrayStart(layout.len())
-        } else {
-            Token::MapStart(layout.len())
-        };
-
-        self.encode_container(start, |encoder| {
-            if let Some(tag) = &settings.tag {
-                if !settings.array_like {
-                    encoder.writer.write_key(Token::Str(&settings.tag_field));
-                }
-
-                encoder.encode(tag.bind(py))?;
-            }
-
-            for field in &layout.fields {
-                let value = obj.getattr(field.key.bind(py))?;
-
-                if !settings.array_like {
-                    encoder.writer.write_key(Token::Str(&field.name));
-                }
-
-                encoder.encode(&value)?;
-            }
-
             Ok(())
         })
     }
@@ -1079,7 +998,7 @@ fn collect_list<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> {
     Ok(list)
 }
 
-fn instance_fields(obj: &Bound<'_, PyAny>, layout: &StructLayout) -> PyResult<Option<Vec<Field>>> {
+fn instance_fields(obj: &Bound<'_, PyAny>, layout: &RecordLayout) -> PyResult<Option<Vec<Field>>> {
     if !layout.fields.is_empty() {
         return Ok(None);
     }
@@ -1115,9 +1034,9 @@ fn read_attribute<'py>(
 fn is_omitted_field(
     class: &Bound<'_, PyAny>,
     field: &Field,
-    struct_default: Option<(&Py<StructInfo>, usize)>,
+    struct_default: Option<(&Py<ClassLayout>, usize)>,
     value: &Bound<'_, PyAny>,
-    settings: &StructSettings,
+    settings: &RecordSettings,
 ) -> PyResult<bool> {
     if field.accepts_unset && value.is(unset(value.py())?) {
         return Ok(true);
@@ -1126,7 +1045,7 @@ fn is_omitted_field(
         return Ok(false);
     }
     let default = match struct_default {
-        Some((info, index)) => match &info.get().layout.get().field_defaults[index] {
+        Some((info, index)) => match &info.get().field_defaults[index] {
             None => return Ok(false),
             Some(FieldDefault::Factory(factory)) => {
                 let factory = factory.bind(value.py());

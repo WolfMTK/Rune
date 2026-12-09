@@ -33,12 +33,12 @@ def _struct_copy(object: _T) -> _T: ...
 def _struct_replace(object: _T, changes: dict[str, Any]) -> _T: ...
 def force_setattr(object: Any, name: str, value: Any) -> None: ...
 def _model_finalize(
-        cls: type,
-        fields: tuple,
-        encode_fields: tuple,
-        defaults: tuple,
-        keyword_only: int,
-        config: Any,
+    cls: type,
+    fields: tuple,
+    encode_fields: tuple,
+    defaults: tuple,
+    keyword_only: int,
+    config: Any,
 ) -> None: ...
 
 # common/convert.rs

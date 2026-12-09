@@ -1,5 +1,4 @@
 from collections.abc import Mapping
-from contextvars import ContextVar
 from copy import copy, deepcopy
 from inspect import Signature
 from types import MemberDescriptorType
@@ -9,6 +8,9 @@ from typing import (
     ClassVar,
     Self,
     cast,
+    get_args,
+    get_origin,
+    get_type_hints,
 )
 
 from rune import json, to_builtins
@@ -29,11 +31,10 @@ from rune.rune import convert, force_setattr
 from rune.struct import (
     StructConfig,
     _is_default,
+    _self_namespace,
     _StructMethods,
 )
 from rune.validators import AfterValidator, _meta_error_detail
-
-_VALIDATING: ContextVar[bool] = ContextVar("_rune_model_validating", default=False)
 
 
 def _initialize_private_attributes(instance: Any) -> None:
@@ -67,6 +68,48 @@ def _model_dec_hook(target: Any, value: Any) -> Any:
     return value
 
 
+def _apply_after_validator(
+    validator: AfterValidator, value: Any, original_value: Any, name: str
+) -> Any:
+    try:
+        return validator(value)
+    except ValidationError as exc:
+        exc._prepend_location(name)
+        raise
+    except (ValueError, TypeError) as exc:
+        message = str(exc)
+        detail = {
+            "type": "value_error",
+            "loc": (name,),
+            "msg": message,
+            "input": original_value,
+        }
+        raise ValidationError(message, details=[detail]) from exc
+
+
+def _apply_field_constraints(
+    metadata: Meta,
+    annotation: Any,
+    value: Any,
+    original_value: Any,
+    name: str,
+    strict: bool,
+) -> Any:
+    try:
+        return convert(
+            value,
+            type=Annotated[annotation, metadata],
+            strict=strict,
+            dec_hook=_model_dec_hook,
+        )
+    except ValidationError as exc:
+        detail = _meta_error_detail(value, original_value, name, metadata)
+        if detail is not None:
+            raise ValidationError(detail["msg"], details=[detail]) from None
+        exc._prepend_location(name)
+        raise
+
+
 def _class_cache(cls: type, name: str) -> dict[Any, Any]:
     if (cache := cls.__dict__.get(name)) is None:
         cache = {}
@@ -95,50 +138,34 @@ class BaseModelMeta(type):
         ).build()
 
     def __call__(cls, *args: Any, **kwargs: Any) -> Any:
-        if _VALIDATING.get():
-            return super().__call__(*args, **kwargs)
-
-        model_fields: Mapping[str, FieldInfo] = cls.__model_fields__
-
-        for name, alias in cls.__model_aliases__.items():
-            if alias in kwargs:
-                kwargs.setdefault(name, kwargs.pop(alias))
-
-        extras = {key: kwargs.pop(key) for key in tuple(kwargs) if key not in model_fields}
-        arguments = dict(cls.__signature__.bind_partial(*args, **kwargs).arguments)
-
-        details = [
-            {
-                "type": "missing",
-                "loc": (name,),
-                "msg": "Field required",
-                "input": arguments,
-            }
-            for name, info in model_fields.items()
-            if info.is_required and name not in arguments
-        ]
-
-        if details:
-            raise ValidationError(
-                f"{len(details)} validation error(s) for {cls.__name__}",
-                details=details,
-            )
-
-        instance = cls.model_validate(arguments)
-        force_setattr(instance, "__rune_fields_set__", frozenset(arguments))
-
-        if extras:
-            extra_mode = cls.model_config.get("extra", "ignore") or "ignore"
-
-            if extra_mode == "forbid":
-                raise ValidationError(
-                    f"Extra inputs are not permitted: {', '.join(map(repr, extras))}"
+        positional = cls.__match_args__
+        details = []
+        for index, value in enumerate(args):
+            if index >= len(positional):
+                details.append(
+                    {
+                        "type": "unexpected_positional_argument",
+                        "loc": (index,),
+                        "msg": "Unexpected positional argument",
+                        "input": value,
+                    }
                 )
-
-            if extra_mode == "allow":
-                force_setattr(instance, "__rune_extra__", extras)
-
-        return instance
+                continue
+            name = positional[index]
+            if name in kwargs or cls.__model_aliases__.get(name) in kwargs:
+                details.append(
+                    {
+                        "type": "multiple_argument_values",
+                        "loc": (name,),
+                        "msg": "Multiple values for argument",
+                        "input": value,
+                    }
+                )
+                continue
+            kwargs[name] = value
+        if details:
+            raise ValidationError(details[0]["msg"], details)
+        return cls.model_validate(kwargs)
 
     def __getattribute__(cls, name: str) -> Any:
         if not type.__getattribute__(cls, "__dict__").get("__rune_class_ready__", False):
@@ -191,6 +218,20 @@ class BaseModelMeta(type):
             type.__setattr__(cls, "__rune_class_attributes__", class_attributes)
 
         class_attributes[name] = value
+
+    def __rune_field_types__(cls):
+        fields = cls.__model_fields__
+        try:
+            hints = get_type_hints(cls, include_extras=True)
+        except NameError:
+            hints = get_type_hints(cls, localns=_self_namespace(cls), include_extras=True)
+        pairs = []
+        for name in cls.__struct_fields__:
+            annotation = hints.get(name, fields[name].annotation)
+            if get_origin(annotation) is Annotated:
+                annotation = get_args(annotation)[0]
+            pairs.append((name, annotation))
+        return tuple(pairs)
 
     @property
     def model_fields(cls) -> Mapping[str, FieldInfo]:
@@ -331,57 +372,92 @@ class BaseModel(_StructMethods, metaclass=BaseModelMeta):
         if from_attributes is None:
             from_attributes = config.get("from_attributes", False)
 
-        token = _VALIDATING.set(True)
+        if isinstance(obj, Mapping) and not isinstance(obj, dict):
+            obj = dict(obj)
+        result = convert(
+            obj,
+            type=cls,
+            strict=strict,
+            from_attributes=from_attributes,
+            dec_hook=_model_dec_hook,
+        )
+        if not isinstance(obj, dict):
+            cls.__rune_validate_fields__(result, strict)
+        return cast(Self, result)
 
-        try:
-            result = convert(
-                obj,
-                type=cls,
-                strict=strict,
-                from_attributes=from_attributes,
-                dec_hook=_model_dec_hook,
+    @classmethod
+    def __rune_prepare_input__(
+        cls, obj: dict[str, Any]
+    ) -> tuple[dict[str, Any], frozenset[str], dict[str, Any]]:
+        fields = cls.__model_fields__
+        values = dict(obj)
+
+        for name, alias in cls.__model_aliases__.items():
+            if alias in values:
+                values.setdefault(name, values.pop(alias))
+
+        config = cls.__struct_config__
+        record = {}
+        supplied = set()
+
+        for name, key in zip(cls.__struct_fields__, cls.__struct_encode_fields__, strict=True):
+            if name in values:
+                record[key] = values.pop(name)
+            elif key in values:
+                record[key] = values.pop(key)
+            else:
+                continue
+
+            supplied.add(name)
+
+        if config.tag_field is not None and config.tag_field in values:
+            record[config.tag_field] = values.pop(config.tag_field)
+
+        details = [
+            {"type": "missing", "loc": (name,), "msg": "Field required", "input": obj}
+            for name, info in fields.items()
+            if info.is_required and name not in supplied
+        ]
+        extra_mode = cls.model_config.get(
+            "extra", "forbid" if config.forbid_unknown_fields else "ignore"
+        )
+
+        if extra_mode == "forbid":
+            details.extend(
+                {
+                    "type": "extra_forbidden",
+                    "loc": (key,),
+                    "msg": "Extra inputs are not permitted",
+                    "input": value,
+                }
+                for key, value in values.items()
             )
 
-            _initialize_private_attributes(result)
+        if details:
+            raise ValidationError(
+                f"{len(details)} validation error(s) for {cls.__name__}: {details[0]['msg']}",
+                details,
+            )
 
-            for name, info in cls.model_fields.items():
-                value = getattr(result, name)
-                original_value = value
+        return record, frozenset(supplied), values if extra_mode == "allow" else {}
 
-                for metadata in info.metadata:
-                    if isinstance(metadata, AfterValidator):
-                        value = metadata(value)
+    @classmethod
+    def __rune_validate_fields__(cls, result: Self, strict: bool) -> None:
+        _initialize_private_attributes(result)
 
-                    elif isinstance(metadata, Meta):
-                        try:
-                            value = convert(
-                                value,
-                                type=Annotated[info.annotation, metadata],
-                                strict=strict,
-                                dec_hook=_model_dec_hook,
-                            )
-                        except ValidationError:
-                            detail = _meta_error_detail(
-                                value,
-                                original_value,
-                                name,
-                                metadata,
-                            )
+        for name, info in cls.model_fields.items():
+            value = getattr(result, name)
+            original_value = value
 
-                            if detail is None:
-                                raise
+            for metadata in info.metadata:
+                if isinstance(metadata, AfterValidator):
+                    value = _apply_after_validator(metadata, value, original_value, name)
+                elif isinstance(metadata, Meta):
+                    value = _apply_field_constraints(
+                        metadata, info.annotation, value, original_value, name, strict
+                    )
 
-                            raise ValidationError(
-                                detail["msg"],
-                                details=[detail],
-                            ) from None
-
-                force_setattr(result, name, value)
-
-        finally:
-            _VALIDATING.reset(token)
-
-        return cast(Self, result)
+            force_setattr(result, name, value)
 
     @classmethod
     def model_validate_json(

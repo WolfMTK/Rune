@@ -1,6 +1,8 @@
 use pyo3::{
-    PyErr, Python,
+    Bound, IntoPyObjectExt, PyAny, PyErr, PyResult, Python,
     exceptions::{PyOverflowError, PyTypeError, PyValueError},
+    prelude::PyAnyMethods,
+    types::PyTuple,
 };
 
 use crate::{
@@ -13,6 +15,16 @@ use crate::{
 };
 
 pub(crate) struct Fail(Box<Failure>);
+
+fn path_item<'py>(py: Python<'py>, segment: &PathSegment) -> PyResult<Bound<'py, PyAny>> {
+    match segment {
+        PathSegment::MappingKey(key) => Ok(key.bind(py).clone()),
+        PathSegment::Key(key) => key.into_bound_py_any(py),
+        PathSegment::Index(index) => index.into_bound_py_any(py),
+        PathSegment::DictKey => "[key]".into_bound_py_any(py),
+        PathSegment::Ellipsis => "...".into_bound_py_any(py),
+    }
+}
 
 impl Fail {
     pub(crate) fn invalid(message: String) -> Self {
@@ -49,6 +61,18 @@ impl Fail {
     pub(crate) fn at(mut self, segment: PathSegment) -> Self {
         if let Failure::Invalid { reversed_path, .. } = &mut *self.0 {
             reversed_path.push(segment);
+        } else if let Failure::Python(err) = &*self.0 {
+            let result = Python::attach(|py| {
+                if is_validation_error(py, err) {
+                    let result = path_item(py, &segment)
+                        .and_then(|item| err.value(py).call_method1("_prepend_location", (item,)));
+                    return result.map(|_| ());
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                return error.into();
+            }
         }
         self
     }
@@ -75,6 +99,16 @@ impl Fail {
                 cause,
             } => {
                 let err = validation_error(py, with_path(message, &reversed_path));
+                let location = reversed_path
+                    .iter()
+                    .rev()
+                    .map(|item| path_item(py, item))
+                    .collect::<PyResult<Vec<_>>>()
+                    .and_then(|items| PyTuple::new(py, items));
+                if let Err(error) = location.and_then(|loc| err.value(py).setattr("_location", loc))
+                {
+                    return error;
+                }
                 if let Some(cause) = cause {
                     err.set_cause(py, Some(cause.clone_ref(py)));
                     err.set_context(py, Some(cause));

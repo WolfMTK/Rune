@@ -14,6 +14,7 @@ pub(crate) mod defaults;
 pub(crate) mod failure;
 pub(crate) mod lax;
 pub(crate) mod macros;
+pub(crate) mod model;
 pub(crate) mod naming;
 pub(crate) mod py_typing;
 pub(crate) mod raw;

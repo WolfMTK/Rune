@@ -1,8 +1,10 @@
 #![allow(clippy::undocumented_unsafe_blocks)]
 
+use std::{ffi::c_ulong, ptr};
+
 use pyo3::{
     Borrowed, Bound, PyAny, PyErr, PyResult, Python,
-    exceptions::PyTypeError,
+    exceptions::{PyAttributeError, PyTypeError},
     ffi, intern,
     prelude::{PyAnyMethods, PyStringMethods, PyTypeMethods},
     types::{PyString, PyTuple, PyTupleMethods, PyType},
@@ -380,5 +382,50 @@ pub(crate) unsafe extern "C" fn record_new(
             Ok(object) => object.into_ptr(),
             Err(err) => raise(py, err),
         }
+    }
+}
+
+unsafe extern "C" fn frozen_setattro(
+    object: *mut ffi::PyObject,
+    _name: *mut ffi::PyObject,
+    _value: *mut ffi::PyObject,
+) -> std::ffi::c_int {
+    unsafe {
+        let py = Python::assume_attached();
+        let ty = Borrowed::from_ptr(py, object).get_type();
+        let name = ty
+            .name()
+            .map_or_else(|_| "?".to_owned(), |name| name.to_string());
+
+        PyAttributeError::new_err(format!("immutable type: '{name}'")).restore(py);
+        -1
+    }
+}
+
+pub(crate) fn finalize_record_type(cls: &Bound<'_, PyType>, gc: bool, frozen: bool) {
+    let pointer = cls.as_type_ptr();
+
+    unsafe {
+        (*pointer).tp_vectorcall = Some(record_vectorcall);
+
+        if let (Some(current), Some(base)) = ((*pointer).tp_new, ffi::PyBaseObject_Type.tp_new)
+            && ptr::fn_addr_eq(current, base)
+        {
+            (*pointer).tp_new = Some(record_new);
+        }
+
+        if !gc {
+            let flags = (&raw mut (*pointer).tp_flags).cast::<c_ulong>();
+            *flags &= !ffi::Py_TPFLAGS_HAVE_GC;
+
+            (*pointer).tp_dealloc = Some(nogc_dealloc);
+            (*pointer).tp_free = Some(ffi::PyObject_Free);
+        }
+
+        if frozen {
+            (*pointer).tp_setattro = Some(frozen_setattro);
+        }
+
+        ffi::PyType_Modified(pointer);
     }
 }

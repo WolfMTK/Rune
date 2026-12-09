@@ -1,12 +1,12 @@
 #![allow(clippy::undocumented_unsafe_blocks)]
 
 use std::{
-    ffi::{c_int, c_ulong, c_void},
+    ffi::{c_int, c_void},
     ptr,
 };
 
 use pyo3::{
-    Borrowed, Bound, Py, PyAny, PyErr, PyResult, PyTraverseError, PyVisit, Python,
+    Bound, Py, PyAny, PyErr, PyResult, PyTraverseError, PyVisit, Python,
     exceptions::{PyAttributeError, PyTypeError},
     ffi, intern,
     prelude::{PyAnyMethods, PyDictMethods, PyTypeMethods, pyclass, pyfunction, pymethods},
@@ -15,13 +15,14 @@ use pyo3::{
 
 use crate::{
     common::{
+        model::ModelInfo,
         runtime::{
-            allocate, finish, read_slot, record_new as struct_new,
+            allocate, finalize_record_type, finish, read_slot, record_new as struct_new,
             record_vectorcall as struct_vectorcall, track_if_needed, write_slot,
         },
         structures::layout::{ClassLayout, finalize_class_layout, own_class_layout},
     },
-    constants::STRUCT_INFO_ATTRIBUTE as INFO_ATTRIBUTE,
+    constants::{MODEL_INFO_ATTRIBUTE, STRUCT_INFO_ATTRIBUTE as INFO_ATTRIBUTE},
 };
 
 #[pyclass(frozen, module = "rune.rune", name = "_StructInfo")]
@@ -131,22 +132,6 @@ unsafe extern "C" fn struct_setattro(
     }
 }
 
-unsafe extern "C" fn frozen_setattro(
-    object: *mut ffi::PyObject,
-    _name: *mut ffi::PyObject,
-    _value: *mut ffi::PyObject,
-) -> c_int {
-    unsafe {
-        let py = Python::assume_attached();
-        let ty = Borrowed::from_ptr(py, object).get_type();
-        let name = ty
-            .name()
-            .map_or_else(|_| "?".to_owned(), |name| name.to_string());
-        PyAttributeError::new_err(format!("immutable type: '{name}'")).restore(py);
-        -1
-    }
-}
-
 pub(crate) fn mixin_type(py: Python<'_>) -> PyResult<Bound<'_, PyType>> {
     let mut slots = [
         ffi::PyType_Slot {
@@ -212,7 +197,9 @@ pub(crate) fn _struct_finalize<'py>(
         forbid_unknown_fields: flag(config, intern!(py, "forbid_unknown_fields"))?,
     };
     cls.setattr(intern!(py, INFO_ATTRIBUTE), Bound::new(py, info)?)?;
-    finalize_runtime_type(cls, config)?;
+    let gc = flag(config, intern!(py, "gc"))?;
+    let frozen = flag(config, intern!(py, "frozen"))?;
+    finalize_record_type(cls, gc, frozen);
     Ok(())
 }
 
@@ -315,39 +302,6 @@ pub(crate) fn force_setattr(
     Ok(())
 }
 
-fn finalize_runtime_type(cls: &Bound<'_, PyType>, config: &Bound<'_, PyAny>) -> PyResult<()> {
-    let py = cls.py();
-    let gc = flag(config, intern!(py, "gc"))?;
-    let frozen = flag(config, intern!(py, "frozen"))?;
-    let pointer = cls.as_type_ptr();
-
-    unsafe {
-        (*pointer).tp_vectorcall = Some(struct_vectorcall);
-
-        if let (Some(current), Some(base)) = ((*pointer).tp_new, ffi::PyBaseObject_Type.tp_new)
-            && ptr::fn_addr_eq(current, base)
-        {
-            (*pointer).tp_new = Some(struct_new);
-        }
-
-        if !gc {
-            let flags = (&raw mut (*pointer).tp_flags).cast::<c_ulong>();
-            *flags &= !ffi::Py_TPFLAGS_HAVE_GC;
-
-            (*pointer).tp_dealloc = Some(crate::common::runtime::nogc_dealloc);
-            (*pointer).tp_free = Some(ffi::PyObject_Free);
-        }
-
-        if frozen {
-            (*pointer).tp_setattro = Some(frozen_setattro);
-        }
-
-        ffi::PyType_Modified(pointer);
-    }
-
-    Ok(())
-}
-
 #[pyfunction]
 pub(crate) fn _model_finalize<'py>(
     cls: &Bound<'py, PyType>,
@@ -357,7 +311,18 @@ pub(crate) fn _model_finalize<'py>(
     keyword_only: usize,
     config: &Bound<'py, PyAny>,
 ) -> PyResult<()> {
-    finalize_class_layout(cls, fields, encode_fields, defaults, keyword_only)?;
-    finalize_runtime_type(cls, config)?;
+    let py = cls.py();
+    let layout = finalize_class_layout(cls, fields, encode_fields, defaults, keyword_only)?;
+    let info = ModelInfo {
+        fields: fields.clone().unbind(),
+        encode_fields: encode_fields.clone().unbind(),
+        defaults: defaults.clone().unbind(),
+        config: config.clone().unbind(),
+        layout: layout.unbind(),
+    };
+    cls.setattr(intern!(py, MODEL_INFO_ATTRIBUTE), Bound::new(py, info)?)?;
+    let gc = flag(config, intern!(py, "gc"))?;
+    let frozen = flag(config, intern!(py, "frozen"))?;
+    finalize_record_type(cls, gc, frozen);
     Ok(())
 }

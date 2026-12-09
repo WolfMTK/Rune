@@ -19,7 +19,7 @@ use crate::{
             allocate, finish, read_slot, record_new as struct_new,
             record_vectorcall as struct_vectorcall, track_if_needed, write_slot,
         },
-        structures::layout::{ClassLayout, finalize_class_layout},
+        structures::layout::{ClassLayout, finalize_class_layout, own_class_layout},
     },
     constants::STRUCT_INFO_ATTRIBUTE as INFO_ATTRIBUTE,
 };
@@ -296,12 +296,21 @@ pub(crate) fn force_setattr(
     name: &Bound<'_, PyString>,
     value: &Bound<'_, PyAny>,
 ) -> PyResult<()> {
-    info_of(object)?;
+    let ty = object.get_type();
+
+    if own_class_layout(ty.as_any())?.is_none() {
+        return Err(PyTypeError::new_err(
+            "object must be an instance of a Rune record type",
+        ));
+    }
+
     let status =
         unsafe { ffi::PyObject_GenericSetAttr(object.as_ptr(), name.as_ptr(), value.as_ptr()) };
+
     if status < 0 {
         return Err(PyErr::fetch(object.py()));
     }
+
     track_if_needed(object.as_ptr(), value.as_ptr());
     Ok(())
 }

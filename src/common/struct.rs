@@ -56,10 +56,6 @@ impl StructInfo {
 }
 
 impl StructInfo {
-    pub(crate) fn len(&self) -> usize {
-        self.layout.get().len()
-    }
-
     pub(crate) fn field_types<'py>(
         &self,
         py: Python<'py>,
@@ -87,19 +83,16 @@ fn unset_field(name: &Bound<'_, PyString>) -> PyErr {
     }
 }
 
-pub(crate) fn field_value<'py>(
+fn field_value<'py>(
     object: &Bound<'py, PyAny>,
-    info: &StructInfo,
+    layout: &ClassLayout,
     index: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let layout = info.layout.get();
     read_slot(object, layout.offsets[index])
         .ok_or_else(|| unset_field(layout.names[index].bind(object.py())))
 }
 
-fn find_field(info: &StructInfo, name: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
-    let layout = info.layout.get();
-
+fn find_field(layout: &ClassLayout, name: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
     if let Some(index) = layout
         .names
         .iter()
@@ -202,39 +195,36 @@ pub(crate) fn _struct_finalize<'py>(
     Ok(())
 }
 
-fn info_of<'py>(object: &Bound<'py, PyAny>) -> PyResult<Bound<'py, StructInfo>> {
-    match own_info(&object.get_type())? {
-        Some(info) => Ok(info),
-        None => Err(PyTypeError::new_err("`struct` must be a `rune.Struct`")),
-    }
+fn layout_of<'py>(object: &Bound<'py, PyAny>) -> PyResult<Bound<'py, ClassLayout>> {
+    own_class_layout(object.get_type().as_any())?
+        .ok_or_else(|| PyTypeError::new_err("`struct` must be a `rune.Struct` or `rune.BaseModel`"))
 }
 
 #[pyfunction]
 pub(crate) fn _struct_values<'py>(object: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyTuple>> {
-    let info = info_of(object)?;
-    let info = info.get();
-    let values = (0..info.len())
-        .map(|index| field_value(object, info, index))
+    let layout = layout_of(object)?;
+    let layout = layout.get();
+    let values = (0..layout.len())
+        .map(|index| field_value(object, layout, index))
         .collect::<PyResult<Vec<_>>>()?;
     PyTuple::new(object.py(), values)
 }
 
 #[pyfunction]
 pub(crate) fn _struct_copy<'py>(object: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    let info = info_of(object)?;
-    let info = info.get();
-    let layout = info.layout.get();
+    let layout = layout_of(object)?;
+    let layout = layout.get();
     let copy = allocate(&object.get_type())?;
 
-    for index in 0..info.len() {
+    for index in 0..layout.len() {
         write_slot(
             &copy,
             layout.offsets[index],
-            field_value(object, info, index)?,
+            field_value(object, layout, index)?,
         );
     }
 
-    finish(copy, info.layout.get(), false)
+    finish(copy, layout, false)
 }
 
 #[pyfunction]
@@ -244,26 +234,25 @@ pub(crate) fn _struct_replace<'py>(
     changes: &Bound<'py, PyDict>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = object.py();
-    let info = info_of(object)?;
-    let info = info.get();
-    let layout = info.layout.get();
+    let layout = layout_of(object)?;
+    let layout = layout.get();
     let ty = object.get_type();
     let mut remaining = changes.len();
     let copy = allocate(&ty)?;
-    for index in 0..info.len() {
+    for index in 0..layout.len() {
         let name = layout.names[index].bind(py);
         let value = match changes.get_item(name)? {
             Some(value) => {
                 remaining -= 1;
                 value
             }
-            None => field_value(object, info, index)?,
+            None => field_value(object, layout, index)?,
         };
         write_slot(&copy, layout.offsets[index], value);
     }
     if remaining > 0 {
         for name in changes.keys() {
-            if find_field(info, &name)?.is_none() {
+            if find_field(layout, &name)?.is_none() {
                 return Err(PyTypeError::new_err(format!(
                     "`{}` has no field {}",
                     ty.name()?,
@@ -272,7 +261,7 @@ pub(crate) fn _struct_replace<'py>(
             }
         }
     }
-    finish(copy, info.layout.get(), true)
+    finish(copy, layout, true)
 }
 
 #[pyfunction]

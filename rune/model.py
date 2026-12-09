@@ -201,15 +201,15 @@ class BaseModelMeta(type):
 
     @property
     def __struct_fields__(cls) -> tuple[str, ...]:
-        return cls.__dict__["__rune_struct__"].fields
+        return cls.__dict__["__rune_model__"].fields
 
     @property
     def __struct_encode_fields__(cls) -> tuple[str, ...]:
-        return cls.__dict__["__rune_struct__"].encode_fields
+        return cls.__dict__["__rune_model__"].encode_fields
 
     @property
     def __struct_defaults__(cls) -> tuple[Any, ...]:
-        return cls.__dict__["__rune_struct__"].defaults
+        return cls.__dict__["__rune_model__"].defaults
 
     @property
     def __struct_config__(cls) -> StructConfig:

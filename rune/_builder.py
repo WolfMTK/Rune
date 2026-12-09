@@ -533,7 +533,7 @@ class _ModelLayoutBuilder:
         if base.__dictoffset__:
             self.has_dict = True
 
-        if "__rune_struct__" not in base.__dict__:
+        if "__rune_class_layout__" not in base.__dict__:
             if base.__dictoffset__:
                 self.has_non_slots_bases = True
 

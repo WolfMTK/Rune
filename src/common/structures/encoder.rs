@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     common::{
-        classes::is_struct_class,
+        classes::{is_model_class, is_struct_class},
         defaults::class_default,
         naming::type_name_of,
         py_typing::{
@@ -37,7 +37,7 @@ use crate::{
             datetime_format::TextBuf,
             enums::{BytesType, DecimalFormat, Kind, Order, Token, UuidFormat},
             layout::{
-                Field, FieldDefault, FieldHint, Slot, StructLayout, StructSettings,
+                Field, FieldDefault, FieldHint, ModelLayout, Slot, StructLayout, StructSettings,
                 is_empty_container_type,
             },
             options::Hook,
@@ -58,7 +58,12 @@ use crate::{
 const KIND_CACHE_SIZE: usize = 8;
 const LAYOUT_CACHE_SIZE: usize = 256;
 
-pub(crate) type LayoutCache = Mutex<RuneMap<usize, (Py<PyType>, Arc<StructLayout>)>>;
+pub(crate) enum CachedLayout {
+    Struct(Arc<StructLayout>),
+    Model(Arc<ModelLayout>),
+}
+
+pub(crate) type LayoutCache = Mutex<RuneMap<usize, (Py<PyType>, CachedLayout)>>;
 type KindCache<'py> = SmallVec<[(usize, Bound<'py, PyType>, Kind); 8]>;
 type EnumCache<'py> = SmallVec<[(usize, Bound<'py, PyAny>, Bound<'py, PyAny>); 4]>;
 
@@ -115,6 +120,8 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
             kind
         } else if is_enum_class(&ty)? {
             Kind::Enum
+        } else if is_model_class(&ty)? {
+            Kind::Model(self.cached_model_layout(&ty)?)
         } else if is_struct_class(&ty)? {
             Kind::Struct(self.cached_layout(&ty, false)?)
         } else if is_plain_class(&ty)? {
@@ -137,24 +144,24 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
 
     fn cached_layout(&self, ty: &Bound<'py, PyType>, plain: bool) -> PyResult<Arc<StructLayout>> {
         let key = ty.as_ptr() as usize;
-        let cached = self
-            .layouts
-            .lock()
-            .get(&key)
-            .map(|(_, layout)| layout.clone());
-        if let Some(layout) = cached {
-            return Ok(layout);
+
+        if let Some((_, CachedLayout::Struct(layout))) = self.layouts.lock().get(&key) {
+            return Ok(layout.clone());
         }
+
         let layout = Arc::new(if plain {
             StructLayout::load_plain(ty)?
         } else {
             StructLayout::load(ty, ty)?
         });
+
         let evicted = {
             let mut layouts = self.layouts.lock();
-            if let Some((_, cached)) = layouts.get(&key) {
+
+            if let Some((_, CachedLayout::Struct(cached))) = layouts.get(&key) {
                 return Ok(cached.clone());
             }
+
             let evicted = if layouts.len() >= LAYOUT_CACHE_SIZE {
                 layouts
                     .keys()
@@ -164,7 +171,46 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
             } else {
                 None
             };
-            layouts.insert(key, (ty.clone().unbind(), layout.clone()));
+
+            layouts.insert(
+                key,
+                (ty.clone().unbind(), CachedLayout::Struct(layout.clone())),
+            );
+            evicted
+        };
+        drop(evicted);
+        Ok(layout)
+    }
+
+    fn cached_model_layout(&self, ty: &Bound<'py, PyType>) -> PyResult<Arc<ModelLayout>> {
+        let key = ty.as_ptr() as usize;
+
+        if let Some((_, CachedLayout::Model(layout))) = self.layouts.lock().get(&key) {
+            return Ok(layout.clone());
+        }
+
+        let layout = Arc::new(ModelLayout::load(ty, ty)?);
+        let evicted = {
+            let mut layouts = self.layouts.lock();
+
+            if let Some((_, CachedLayout::Model(cached))) = layouts.get(&key) {
+                return Ok(cached.clone());
+            }
+
+            let evicted = if layouts.len() >= LAYOUT_CACHE_SIZE {
+                layouts
+                    .keys()
+                    .next()
+                    .copied()
+                    .and_then(|key| layouts.remove(&key))
+            } else {
+                None
+            };
+
+            layouts.insert(
+                key,
+                (ty.clone().unbind(), CachedLayout::Model(layout.clone())),
+            );
             evicted
         };
         drop(evicted);
@@ -249,6 +295,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
             Kind::Set => return self.encode_items(obj.cast::<PySet>()?.iter()),
             Kind::FrozenSet => return self.encode_items(obj.cast::<PyFrozenSet>()?.iter()),
             Kind::Struct(layout) => return self.encode_struct(obj, &layout),
+            Kind::Model(layout) => return self.encode_model(obj, &layout),
             Kind::Uncommon => return self.encode_uncommon(obj),
             Kind::Unknown => return self.encode_with_hook(obj),
         }
@@ -969,6 +1016,40 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
                 encoder.writer.write_key(Token::Str(name));
                 encoder.encode(&value)?;
             }
+            Ok(())
+        })
+    }
+
+    #[inline(always)]
+    fn encode_model(&mut self, obj: &Bound<'py, PyAny>, layout: &ModelLayout) -> PyResult<()> {
+        let py = obj.py();
+        let settings = &layout.settings;
+
+        let start = if settings.array_like {
+            Token::ArrayStart(layout.len())
+        } else {
+            Token::MapStart(layout.len())
+        };
+
+        self.encode_container(start, |encoder| {
+            if let Some(tag) = &settings.tag {
+                if !settings.array_like {
+                    encoder.writer.write_key(Token::Str(&settings.tag_field));
+                }
+
+                encoder.encode(tag.bind(py))?;
+            }
+
+            for field in &layout.fields {
+                let value = obj.getattr(field.key.bind(py))?;
+
+                if !settings.array_like {
+                    encoder.writer.write_key(Token::Str(&field.name));
+                }
+
+                encoder.encode(&value)?;
+            }
+
             Ok(())
         })
     }

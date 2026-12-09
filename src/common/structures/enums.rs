@@ -23,7 +23,7 @@ use crate::{
         raw::Raw,
         reader::{Text, kind},
         structures::{
-            layout::{ClassLayout, StructLayout, own_class_layout},
+            layout::{ClassLayout, ModelLayout, StructLayout, own_class_layout},
             plan::{ArrayPlan, EnumPlan, LiteralPlan, RecordPlan, TuplePlan, UnionPlan},
             values::string_from_read_text,
         },
@@ -544,6 +544,7 @@ pub(crate) enum Kind {
     Enum,
     Uncommon,
     Struct(Arc<StructLayout>),
+    Model(Arc<ModelLayout>),
     Raw,
     Ext,
     Unknown,

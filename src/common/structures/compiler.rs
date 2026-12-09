@@ -26,7 +26,7 @@ use crate::{
                 AbstractContainer, ArrayOutput, BytesType, Constraint, ConstraintSubject,
                 Constructor, Insertion, Primitive, Shape,
             },
-            layout::{Field, ModelLayout, StructLayout, TupleLayout, own_class_layout},
+            layout::{Field, ModelLayout, StructLayout, TupleLayout},
             plan::{
                 ArrayPlan, ConstraintSet, EnumPlan, FieldDecode, FieldPlan, GcMode, LiteralPlan,
                 Node, RecordPlan, TuplePlan, UnionMember, UnionPlan,

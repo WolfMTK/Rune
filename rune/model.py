@@ -25,7 +25,7 @@ from rune.fields import (
     _normalize_field_filter,
 )
 from rune.meta import Meta
-from rune.rune import _StructMixin, convert, force_setattr
+from rune.rune import convert, force_setattr
 from rune.struct import (
     StructConfig,
     _is_default,
@@ -256,7 +256,7 @@ def _merge_model_config(
     return config
 
 
-class BaseModel(_StructMixin, _StructMethods, metaclass=BaseModelMeta):
+class BaseModel(_StructMethods, metaclass=BaseModelMeta):
     __rune_model_root__ = True
     model_config: ClassVar[dict[str, Any]] = _DEFAULT_MODEL_CONFIG.copy()
 

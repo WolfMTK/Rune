@@ -15,14 +15,13 @@ use pyo3::{
 
 use crate::{
     common::{
-        model::ModelInfo,
         runtime::{
             allocate, finalize_record_type, finish, read_slot, record_new as struct_new,
-            record_vectorcall as struct_vectorcall, track_if_needed, write_slot,
+            track_if_needed, write_slot,
         },
         structures::layout::{ClassLayout, finalize_class_layout, own_class_layout},
     },
-    constants::{MODEL_INFO_ATTRIBUTE, STRUCT_INFO_ATTRIBUTE as INFO_ATTRIBUTE},
+    constants::STRUCT_INFO_ATTRIBUTE as INFO_ATTRIBUTE,
 };
 
 #[pyclass(frozen, module = "rune.rune", name = "_StructInfo")]
@@ -299,30 +298,5 @@ pub(crate) fn force_setattr(
     }
 
     track_if_needed(object.as_ptr(), value.as_ptr());
-    Ok(())
-}
-
-#[pyfunction]
-pub(crate) fn _model_finalize<'py>(
-    cls: &Bound<'py, PyType>,
-    fields: &Bound<'py, PyTuple>,
-    encode_fields: &Bound<'py, PyTuple>,
-    defaults: &Bound<'py, PyTuple>,
-    keyword_only: usize,
-    config: &Bound<'py, PyAny>,
-) -> PyResult<()> {
-    let py = cls.py();
-    let layout = finalize_class_layout(cls, fields, encode_fields, defaults, keyword_only)?;
-    let info = ModelInfo {
-        fields: fields.clone().unbind(),
-        encode_fields: encode_fields.clone().unbind(),
-        defaults: defaults.clone().unbind(),
-        config: config.clone().unbind(),
-        layout: layout.unbind(),
-    };
-    cls.setattr(intern!(py, MODEL_INFO_ATTRIBUTE), Bound::new(py, info)?)?;
-    let gc = flag(config, intern!(py, "gc"))?;
-    let frozen = flag(config, intern!(py, "frozen"))?;
-    finalize_record_type(cls, gc, frozen);
     Ok(())
 }

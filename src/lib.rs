@@ -42,13 +42,14 @@ mod rune {
     }
 
     #[pymodule_export]
+    use crate::common::model::_model_finalize;
+    #[pymodule_export]
     use crate::common::raw::Raw;
     #[pymodule_export]
     use crate::common::sentinel::{Missing, NoDefault};
     #[pymodule_export]
     use crate::common::r#struct::{
-        _model_finalize, _struct_copy, _struct_finalize, _struct_replace, _struct_values,
-        force_setattr,
+        _struct_copy, _struct_finalize, _struct_replace, _struct_values, force_setattr,
     };
     #[pymodule_export]
     use crate::common::structures::converter::convert::convert;

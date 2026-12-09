@@ -15,7 +15,7 @@ from rune._fields import _collect_field_definitions, get_namespace_annotations
 from rune._sentinel import MISSING as _MISSING
 from rune._sentinel import NODEFAULT
 from rune.fields import FieldInfo, _build_model_signature, _collect_model_fields, _is_computed_field
-from rune.rune import _struct_finalize, _StructMixin
+from rune.rune import _model_finalize
 from rune.struct import (
     _ROOT_CONFIG,
     StructConfig,
@@ -135,7 +135,7 @@ class _ModelClassBuilder:
         for key, value in metadata.items():
             type.__setattr__(model_cls, key, value)
 
-        _struct_finalize(model_cls, (), (), (), 0, _ROOT_CONFIG)
+        _model_finalize(model_cls, (), (), (), 0, _ROOT_CONFIG)
         self.metaclass._root = model_cls
         return model_cls
 
@@ -313,7 +313,7 @@ class _ModelClassBuilder:
         type.__setattr__(self.model_cls, "__rune_options__", self.built.options)
         type.__setattr__(self.model_cls, "__rune_config__", config)
         type.__setattr__(self.model_cls, "__rune_positional__", self.positional)
-        _struct_finalize(
+        _model_finalize(
             self.model_cls,
             self.fields,
             self.encode_fields,
@@ -524,9 +524,6 @@ class _ModelLayoutBuilder:
     def collect_base(self, base: type) -> None:
         if not isinstance(base, type):
             raise TypeError("All base classes must be types")
-
-        if base is _StructMixin:
-            return
 
         if base.__weakrefoffset__:
             self.has_weakref = True

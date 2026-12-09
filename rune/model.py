@@ -310,6 +310,10 @@ class BaseModel(_StructMethods, metaclass=BaseModelMeta):
         for name in type(self).__model_fields__:
             yield name, getattr(self, name)
 
+    def __rich_repr__(self):
+        for name in type(self).model_fields:
+            yield name, getattr(self, name)
+
     @classmethod
     def model_validate(
         cls,

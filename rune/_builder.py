@@ -183,12 +183,14 @@ class _ModelClassBuilder:
             )
 
     def prepare_bases(self) -> tuple[type, ...]:
-        if any("__rune_struct__" in base.__dict__ for base in self.bases):
+        root = self.metaclass._root
+
+        if any(root in base.__mro__ for base in self.bases):
             return self.bases
 
         return (
             *(base for base in self.bases if base is not object),
-            self.metaclass._root,
+            root,
         )
 
     def prepare_namespace(self) -> tuple[str, ...]:

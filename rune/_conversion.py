@@ -6,7 +6,7 @@ from functools import cache
 from typing import Any
 
 from rune import json
-from rune.struct import Struct, _is_default
+from rune.struct import _is_default, _is_struct_type
 from rune.unset import UNSET
 
 _BUILTIN_SCALARS = frozenset((str, int, float, bool))
@@ -122,7 +122,7 @@ class _Converter:
             )
         if isinstance(obj, Mapping):
             return self.convert_mapping(obj)
-        if isinstance(obj, Struct):
+        if _is_struct_type(cls):
             return self.convert_struct(obj, is_key)
         if isinstance(obj, enum.Enum):
             return obj.value
@@ -177,7 +177,7 @@ class _Converter:
         ]
         return tuple(converted) if is_key else converted
 
-    def convert_struct(self, obj: Struct, is_key: bool) -> Any:
+    def convert_struct(self, obj: Any, is_key: bool) -> Any:
         cls = type(obj)
         config = cls.__struct_config__
         names = cls.__struct_fields__

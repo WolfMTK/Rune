@@ -52,11 +52,20 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
     pub(crate) fn decode_datetime(&mut self, accepted: u16) -> Decoded<'py> {
         let py = self.py;
         let found = self.expect_kind(accepted, "datetime", kind::name)?;
-        if found == kind::STR && !self.plan.lax {
+        let scalar = if found == kind::STR {
             let text = self.wire.read_string()?;
-            return datetime_from_text(py, &text);
-        }
-        let scalar = self.wire.read_scalar()?;
+            if !self.plan.lax
+                || matches!(
+                    text.as_bytes(),
+                    [b'0'..=b'9', b'0'..=b'9', b'0'..=b'9', b'0'..=b'9', b'-', ..]
+                )
+            {
+                return datetime_from_text(py, &text);
+            }
+            Scalar::Str(text)
+        } else {
+            self.wire.read_scalar()?
+        };
         if let Scalar::Ext { code, data } = scalar {
             if code != TIMESTAMP_EXT_CODE {
                 return Err(Fail::mismatch("datetime", kind::name(kind::EXT)));

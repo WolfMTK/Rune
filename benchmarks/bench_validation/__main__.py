@@ -7,7 +7,7 @@ import tempfile
 
 from ..generate_data import make_filesystem_data
 
-LIBRARIES = ["rune", "msgspec", "mashumaro", "cattrs", "pydantic"]
+LIBRARIES = ["rune", "rune_model", "msgspec", "mashumaro", "cattrs", "pydantic"]
 
 
 parser = argparse.ArgumentParser(description="Benchmark different python validation libraries")

@@ -14,7 +14,7 @@ use pyo3::{
 
 use crate::{
     common::{
-        classes::{check_instantiable_alias, has_default_call, struct_info},
+        classes::check_instantiable_alias,
         macros::first_matching_kind,
         py_typing::{
             abc_collection, abc_mapping, abc_mutable_mapping, abc_mutable_sequence,
@@ -22,10 +22,9 @@ use crate::{
         },
         raw::Raw,
         reader::{Text, kind},
-        r#struct::StructInfo,
         structures::{
-            layout::StructLayout,
-            plan::{ArrayPlan, EnumPlan, LiteralPlan, StructPlan, TuplePlan, UnionPlan},
+            layout::{ClassLayout, RecordLayout, own_class_layout},
+            plan::{ArrayPlan, EnumPlan, LiteralPlan, RecordPlan, TuplePlan, UnionPlan},
             values::string_from_read_text,
         },
         types::{ConstraintSetId, NodeId},
@@ -98,6 +97,7 @@ pub(crate) enum Value<'a> {
 }
 
 pub(crate) enum PathSegment {
+    MappingKey(Py<PyAny>),
     Key(String),
     Index(usize),
     DictKey,
@@ -134,7 +134,7 @@ pub(crate) enum Shape {
         key: NodeId,
         values: NodeId,
     },
-    Struct(Box<StructPlan>),
+    Record(Box<RecordPlan>),
     NamedTuple(TuplePlan),
     Custom(Py<PyAny>),
     Decimal,
@@ -165,7 +165,7 @@ impl Shape {
             Self::Array(array) => array.items.iter().copied().any(matches),
             Self::Dict { values, .. } | Self::Frozendict { values, .. } => matches(*values),
             Self::AbstractArray(inner) | Self::AbstractDict(inner) => matches(*inner),
-            Self::Struct(plan) => plan.fields.iter().map(|field| field.node).any(matches),
+            Self::Record(plan) => plan.fields.iter().map(|field| field.node).any(matches),
             Self::NamedTuple(plan) => plan.fields.iter().copied().any(matches),
             Self::Constrained { inner, .. } => matches(*inner),
             _ => false,
@@ -176,7 +176,7 @@ impl Shape {
         match self {
             Self::Enum(plan) => plan.has_custom_missing,
             Self::Custom(_) => has_hook,
-            Self::Struct(plan) => plan.constructor.calls_user_code(),
+            Self::Record(plan) => plan.constructor.calls_user_code(),
             Self::NamedTuple(plan) => !plan.has_generated_new,
             _ => false,
         }
@@ -197,11 +197,11 @@ impl Shape {
             Self::TimeDelta if lax => kind::NUMBER_OR_STR,
             Self::TimeDelta => kind::STR,
             Self::Array(_) | Self::AbstractArray(_) | Self::NamedTuple(_) => kind::ARRAY,
-            Self::Struct(plan) if plan.array_like => kind::ARRAY,
+            Self::Record(plan) if plan.array_like => kind::ARRAY,
             Self::Dict { .. }
             | Self::AbstractDict(_)
             | Self::Frozendict { .. }
-            | Self::Struct(_) => kind::MAP,
+            | Self::Record(_) => kind::MAP,
             Self::Constrained { accepted_kinds, .. } => *accepted_kinds,
         }
     }
@@ -305,7 +305,7 @@ impl Primitive {
 
 pub(crate) enum Constructor {
     Direct {
-        info: Py<StructInfo>,
+        layout: Py<ClassLayout>,
         class: Py<PyType>,
         alias: Option<Py<PyAny>>,
         post_init: Option<Py<PyAny>>,
@@ -325,17 +325,21 @@ impl Constructor {
         } else {
             return Ok(Self::Init);
         };
+
         let py = ty.py();
-        if !has_default_call(class)? {
+        let Some(layout) = own_class_layout(class)? else {
             return Ok(Self::Init);
-        }
+        };
+        let post_init = layout
+            .get()
+            .post_init
+            .as_ref()
+            .map(|hook| hook.clone_ref(py));
         Ok(Self::Direct {
-            info: struct_info(class)?.unbind(),
+            layout: layout.unbind(),
             class: class.cast::<PyType>()?.clone().unbind(),
             alias,
-            post_init: class
-                .getattr_opt(intern!(py, "__post_init__"))?
-                .map(Bound::unbind),
+            post_init,
         })
     }
 
@@ -347,7 +351,6 @@ impl Constructor {
         }
     }
 }
-
 #[derive(Default)]
 pub(crate) enum DecimalFormat {
     #[default]
@@ -541,7 +544,7 @@ pub(crate) enum Kind {
     FrozenSet,
     Enum,
     Uncommon,
-    Struct(Arc<StructLayout>),
+    Struct(Arc<RecordLayout>),
     Raw,
     Ext,
     Unknown,

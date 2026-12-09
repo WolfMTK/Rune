@@ -47,7 +47,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
             return self.build_named_tuple(items, member);
         }
         if let Some(union) = self.tagged_group(id)
-            && self.plan.struct_plan(union.tagged[0]).array_like
+            && self.plan.record_plan(union.tagged[0]).array_like
         {
             if items.is_empty() {
                 return Err(Length::at_least(1).violation(0));
@@ -55,7 +55,7 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
             let member = self.lookup_tag(union, &items[0], PathSegment::Index(0))?;
             return self.sequence_to_struct(items, member, true);
         }
-        let array_struct = |shape: &Shape| matches!(shape, Shape::Struct(plan) if plan.array_like);
+        let array_struct = |shape: &Shape| matches!(shape, Shape::Record(plan) if plan.array_like);
         if let Some(member) = self.find(id, array_struct) {
             return self.sequence_to_struct(items, member, false);
         }

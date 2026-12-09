@@ -26,7 +26,6 @@ import rune
 from rune.meta import Meta
 from rune.struct import (
     NODEFAULT,
-    StructMeta,
     _DefaultFactory,
     _is_struct_type,
     _struct_field_types,
@@ -481,7 +480,7 @@ class _Builder:
         )
         return Field(name, encode_name, self.build(annotation), required, default, default_factory)
 
-    def _struct(self, tp: Any, origin: StructMeta) -> Any:
+    def _struct(self, tp: Any, origin: type) -> Any:
         cached = self.memo.get(tp)
         if cached is not None:
             return cached

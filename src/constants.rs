@@ -18,7 +18,8 @@ pub(crate) const PATH_PREFIX: &str = " - at `$";
 pub(crate) const KEY_PATH_PREFIX: &str = " - at `key` in `$";
 pub(crate) const TIMESTAMP_EXT_CODE: i8 = -1;
 pub(crate) const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_992.0;
-
+pub(crate) const CLASS_LAYOUT_ATTRIBUTE: &str = "__rune_class_layout__";
+pub(crate) const MODEL_INFO_ATTRIBUTE: &str = "__rune_model__";
 pub(crate) const BUILTIN_BYTES: u16 = 1 << 0;
 pub(crate) const BUILTIN_BYTEARRAY: u16 = 1 << 1;
 pub(crate) const BUILTIN_MEMORYVIEW: u16 = 1 << 2;

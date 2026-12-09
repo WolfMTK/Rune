@@ -1,25 +1,125 @@
 use std::sync::{Arc, OnceLock};
 
 use pyo3::{
-    Bound, Py, PyAny, PyResult, Python, intern,
-    prelude::{PyAnyMethods, PyDictMethods, PyStringMethods},
-    types::{PyByteArray, PyDict, PyList, PySet, PyString, PyTupleMethods},
+    Bound, Py, PyAny, PyResult, Python,
+    exceptions::PyRuntimeError,
+    ffi, intern,
+    prelude::{PyAnyMethods, PyDictMethods, PyStringMethods, PyTypeMethods},
+    pyclass, pymethods,
+    types::{PyByteArray, PyDict, PyList, PySet, PyString, PyTuple, PyTupleMethods, PyType},
 };
 
 use crate::{
     common::{
         cache::{cached_fields, plain_fields},
-        classes::{has_generated_new, struct_field_pairs, struct_info},
-        py_typing::{
-            date, datetime, is_enum_class, is_literal_origin, is_type, is_union_origin,
-            resolve_generic_fields, resolve_namedtuple_fields, time, timedelta, type_args,
-            type_origin,
+        classes::{
+            has_generated_new, model_field_pairs, model_info, struct_field_pairs, struct_info,
         },
-        r#struct::{FieldDefault, StructInfo},
+        py_typing::{
+            date, datetime, default_factory_type, is_enum_class, is_literal_origin, is_type,
+            is_union_origin, nodefault, resolve_generic_fields, resolve_namedtuple_fields, time,
+            timedelta, type_args, type_origin,
+        },
         structures::compiler::accepts_unset,
     },
+    constants::CLASS_LAYOUT_ATTRIBUTE,
     msgpack::structures::MsgpackWriter,
 };
+
+pub(crate) enum FieldDefault {
+    Value(Py<PyAny>),
+    Factory(Py<PyAny>),
+}
+
+impl FieldDefault {
+    pub(crate) fn produce<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match self {
+            Self::Value(value) => Ok(value.bind(py).clone()),
+            Self::Factory(factory) => factory.bind(py).call0(),
+        }
+    }
+
+    pub(crate) fn object(&self) -> &Py<PyAny> {
+        match self {
+            Self::Value(object) | Self::Factory(object) => object,
+        }
+    }
+}
+
+#[pyclass(frozen, module = "rune.rune", name = "_ClassLayout")]
+pub(crate) struct ClassLayout {
+    pub(crate) names: Vec<Py<PyString>>,
+    pub(crate) encode_names: Vec<Py<PyString>>,
+    pub(crate) offsets: Vec<isize>,
+    pub(crate) field_defaults: Vec<Option<FieldDefault>>,
+    pub(crate) positional: usize,
+    pub(crate) post_init: Option<Py<PyAny>>,
+    pub(crate) owner: usize,
+    pub(crate) field_types: OnceLock<Py<PyAny>>,
+}
+
+#[pymethods]
+impl ClassLayout {
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        for default in self.field_defaults.iter().flatten() {
+            visit.call(default.object())?;
+        }
+        visit.call(&self.post_init)?;
+        visit.call(self.field_types.get())?;
+        Ok(())
+    }
+}
+
+impl ClassLayout {
+    pub(crate) fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub(crate) fn field_types<'py>(
+        &self,
+        py: Python<'py>,
+        resolve: impl FnOnce() -> PyResult<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(types) = self.field_types.get() {
+            return Ok(types.bind(py).clone());
+        }
+
+        let types = resolve()?;
+        let _ = self.field_types.set(types.clone().unbind());
+
+        Ok(types)
+    }
+
+    pub(crate) fn produce_default<'py>(
+        &self,
+        py: Python<'py>,
+        index: usize,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        self.field_defaults[index]
+            .as_ref()
+            .map(|default| default.produce(py))
+            .transpose()
+    }
+}
+
+pub(crate) fn own_class_layout<'py>(
+    class: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, ClassLayout>>> {
+    let Ok(ty) = class.cast::<PyType>() else {
+        return Ok(None);
+    };
+    let py = ty.py();
+
+    let Some(layout) = ty.getattr_opt(intern!(py, CLASS_LAYOUT_ATTRIBUTE))? else {
+        return Ok(None);
+    };
+
+    let Ok(layout) = layout.cast_into::<ClassLayout>() else {
+        return Ok(None);
+    };
+
+    Ok((layout.get().owner == ty.as_ptr() as usize).then_some(layout))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FieldHint {
@@ -168,18 +268,21 @@ impl Field {
 }
 
 #[derive(Default)]
-pub(crate) struct StructSettings {
+pub(crate) struct RecordSettings {
     pub(crate) tag: Option<Py<PyAny>>,
     pub(crate) tag_field: String,
     pub(crate) array_like: bool,
     pub(crate) omit_defaults: bool,
     pub(crate) forbid_unknown_fields: bool,
-    pub(crate) info: Option<Py<StructInfo>>,
+    pub(crate) layout: Option<Py<ClassLayout>>,
 }
 
-impl StructSettings {
+impl RecordSettings {
     pub(crate) fn of_class(class: &Bound<'_, PyAny>) -> PyResult<Self> {
         let py = class.py();
+        if crate::common::classes::is_model_class(class)? {
+            return Self::of_model(class);
+        }
         let info = struct_info(class)?;
         let state = info.get();
         Ok(Self {
@@ -191,12 +294,38 @@ impl StructSettings {
             array_like: state.array_like,
             omit_defaults: state.omit_defaults,
             forbid_unknown_fields: state.forbid_unknown_fields,
-            info: Some(info.unbind()),
+            layout: Some(state.layout.clone_ref(py)),
+        })
+    }
+    fn of_model(class: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let py = class.py();
+        let info = model_info(class)?;
+        let config = info.get().config.bind(py);
+
+        let tag_field = config.getattr(intern!(py, "tag_field"))?;
+
+        Ok(Self {
+            layout: Some(info.get().layout.clone_ref(py)),
+            tag: if tag_field.is_none() {
+                None
+            } else {
+                Some(config.getattr(intern!(py, "tag"))?.unbind())
+            },
+            tag_field: if tag_field.is_none() {
+                String::new()
+            } else {
+                tag_field.extract()?
+            },
+            array_like: config.getattr(intern!(py, "array_like"))?.is_truthy()?,
+            omit_defaults: config.getattr(intern!(py, "omit_defaults"))?.is_truthy()?,
+            forbid_unknown_fields: config
+                .getattr(intern!(py, "forbid_unknown_fields"))?
+                .is_truthy()?,
         })
     }
 }
 
-pub(crate) type ListPlans = Vec<(usize, Arc<StructLayout>)>;
+pub(crate) type ListPlans = Vec<(usize, Arc<RecordLayout>)>;
 
 pub(crate) struct Slot {
     pub(crate) offset: isize,
@@ -249,9 +378,9 @@ impl Slot {
     }
 }
 
-pub(crate) struct StructLayout {
+pub(crate) struct RecordLayout {
     pub(crate) fields: Box<[Field]>,
-    pub(crate) settings: StructSettings,
+    pub(crate) settings: RecordSettings,
     pub(crate) has_unset_fields: bool,
     pub(crate) may_miss_attributes: bool,
     pub(crate) slots: Option<Box<[Slot]>>,
@@ -284,7 +413,7 @@ fn encode_key(text: &str) -> Option<Box<[u8]>> {
     Some(key.into_boxed_slice())
 }
 
-fn json_prefix(py: Python<'_>, settings: &StructSettings) -> PyResult<Option<Box<[u8]>>> {
+fn json_prefix(py: Python<'_>, settings: &RecordSettings) -> PyResult<Option<Box<[u8]>>> {
     if settings.array_like || !is_plain_key(&settings.tag_field) {
         return Ok(None);
     }
@@ -310,8 +439,8 @@ fn json_prefix(py: Python<'_>, settings: &StructSettings) -> PyResult<Option<Box
     Ok(Some(prefix.into_boxed_slice()))
 }
 
-impl StructLayout {
-    fn new(fields: Vec<Field>, settings: StructSettings) -> Self {
+impl RecordLayout {
+    fn new(fields: Vec<Field>, settings: RecordSettings) -> Self {
         let has_unset_fields = fields.iter().any(|field| field.accepts_unset);
         let tag_key_plain = settings.tag.is_some() && is_plain_key(&settings.tag_field);
         Self {
@@ -328,7 +457,12 @@ impl StructLayout {
 
     pub(crate) fn load(ty: &Bound<'_, PyAny>, class: &Bound<'_, PyAny>) -> PyResult<Self> {
         let mut fields: Vec<Field> = if class.is(ty) {
-            struct_field_pairs(ty, class)?
+            let pairs = if crate::common::classes::is_model_class(class)? {
+                model_field_pairs(ty, class)?
+            } else {
+                struct_field_pairs(ty, class)?
+            };
+            pairs
                 .try_iter()?
                 .map(|pair| {
                     let (key, field_ty) = pair?.extract()?;
@@ -338,7 +472,7 @@ impl StructLayout {
         } else {
             cached_fields(ty, resolve_generic_fields(ty.py())?, "Struct")?
         };
-        let settings = StructSettings::of_class(class)?;
+        let settings = RecordSettings::of_class(class)?;
         let json_prefix = json_prefix(ty.py(), &settings)?;
         let binary_tag = match &settings.tag {
             Some(tag) if tag.bind(ty.py()).is_exact_instance_of::<PyString>() => Some(
@@ -346,20 +480,21 @@ impl StructLayout {
             ),
             _ => None,
         };
-        if let Some(info) = &settings.info {
-            let info = info.get();
-            for (field, name) in fields.iter_mut().zip(&info.encode_names) {
+        if let Some(info) = &settings.layout {
+            let layout = info.get();
+            for (field, name) in fields.iter_mut().zip(&layout.encode_names) {
                 field.set_name(name.bind(ty.py()).to_str()?);
             }
-            for (field, default) in fields.iter_mut().zip(&info.field_defaults) {
+            for (field, default) in fields.iter_mut().zip(&layout.field_defaults) {
                 field.set_default(ty.py(), default.as_ref());
             }
         }
-        let slots = if let Some(info) = &settings.info {
-            let info = info.get();
-            if info.owner == ty.as_ptr() as usize {
+        let slots = if let Some(info) = &settings.layout {
+            let layout = info.get();
+            if layout.owner == ty.as_ptr() as usize {
                 Some(
-                    info.offsets
+                    layout
+                        .offsets
                         .iter()
                         .zip(&fields)
                         .map(|(offset, field)| Slot::new(ty.py(), field, *offset))
@@ -390,18 +525,15 @@ impl StructLayout {
             .collect::<PyResult<_>>()?;
         Ok(Self {
             may_miss_attributes: true,
-            ..Self::new(fields, StructSettings::default())
+            ..Self::new(fields, RecordSettings::default())
         })
     }
 
     pub(crate) fn len(&self) -> usize {
         self.fields.len() + usize::from(self.settings.tag.is_some())
     }
-
-    pub(crate) fn has_field(&self, name: &str) -> bool {
-        self.fields.iter().any(|field| &*field.name == name)
-    }
 }
+
 pub(crate) struct TupleLayout {
     pub(crate) fields: Vec<Field>,
     pub(crate) required_count: usize,
@@ -419,4 +551,101 @@ impl TupleLayout {
             fields,
         })
     }
+}
+
+#[allow(clippy::undocumented_unsafe_blocks)]
+fn member_offset(ty: &Bound<'_, PyType>, name: &Bound<'_, PyString>) -> PyResult<isize> {
+    let py = ty.py();
+    for base in ty.mro().iter() {
+        let namespace = base.getattr(intern!(py, "__dict__"))?;
+        let Some(descriptor) = namespace.get_item(name).ok() else {
+            continue;
+        };
+        let member_type = &raw mut ffi::PyMemberDescr_Type;
+        if descriptor.get_type().as_type_ptr() != member_type {
+            break;
+        }
+        return Ok(unsafe {
+            (*(*descriptor.as_ptr().cast::<ffi::PyMemberDescrObject>()).d_member).offset
+        });
+    }
+    Err(PyRuntimeError::new_err(format!(
+        "Failed to get offset for {}",
+        name.repr()?
+    )))
+}
+
+fn field_defaults<'py>(
+    fields: &Bound<'py, PyTuple>,
+    defaults: &Bound<'py, PyTuple>,
+) -> PyResult<Vec<Option<FieldDefault>>> {
+    let py = fields.py();
+    let nodefault = nodefault(py)?;
+    let factory_type = default_factory_type(py)?;
+    let first_default = fields.len() - defaults.len();
+    let mut out = Vec::with_capacity(fields.len());
+    for index in 0..fields.len() {
+        if index < first_default {
+            out.push(None);
+            continue;
+        }
+        let default = defaults.get_item(index - first_default)?;
+        out.push(if default.is(nodefault) {
+            None
+        } else if default.get_type().is(factory_type) {
+            Some(FieldDefault::Factory(
+                default.getattr(intern!(py, "factory"))?.unbind(),
+            ))
+        } else {
+            Some(FieldDefault::Value(default.unbind()))
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn finalize_class_layout<'py>(
+    cls: &Bound<'py, PyType>,
+    fields: &Bound<'py, PyTuple>,
+    encode_fields: &Bound<'py, PyTuple>,
+    defaults: &Bound<'py, PyTuple>,
+    keyword_only: usize,
+) -> PyResult<Bound<'py, ClassLayout>> {
+    let py = cls.py();
+
+    let names = fields
+        .iter()
+        .map(|name| Ok(name.cast_into::<PyString>()?.unbind()))
+        .collect::<PyResult<Vec<_>>>()?;
+
+    let encode_names = encode_fields
+        .iter()
+        .map(|name| Ok(name.cast_into::<PyString>()?.unbind()))
+        .collect::<PyResult<Vec<_>>>()?;
+
+    let offsets = names
+        .iter()
+        .map(|name| member_offset(cls, name.bind(py)))
+        .collect::<PyResult<Vec<_>>>()?;
+
+    let field_defaults = field_defaults(fields, defaults)?;
+
+    let layout = Bound::new(
+        py,
+        ClassLayout {
+            field_defaults,
+            field_types: OnceLock::new(),
+            positional: names.len() - keyword_only,
+            names,
+            encode_names,
+            offsets,
+            post_init: cls
+                .getattr_opt(intern!(py, "__post_init__"))?
+                .map(Bound::unbind),
+            owner: cls.as_ptr() as usize,
+        },
+    )?;
+
+    cls.setattr(intern!(py, CLASS_LAYOUT_ATTRIBUTE), layout.clone())?;
+
+    Ok(layout)
 }

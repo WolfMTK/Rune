@@ -27,7 +27,7 @@ pub(crate) fn is_str_choice(shape: &Shape) -> bool {
 }
 
 pub(crate) fn is_typed_dict(shape: &Shape) -> bool {
-    matches!(shape, Shape::Struct(plan) if matches!(plan.constructor, Constructor::Dict))
+    matches!(shape, Shape::Record(plan) if matches!(plan.constructor, Constructor::Dict))
 }
 
 pub(crate) fn builtin_flag(output: BytesType) -> u16 {

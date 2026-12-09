@@ -97,7 +97,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
                 values,
             } => self.decode_frozendict(class.bind(self.py), *keys, *key, *values),
             Shape::AbstractDict(inner) => self.decode_abstract(*inner, kind::MAP, "object"),
-            Shape::Struct(_) => self.decode_struct(id),
+            Shape::Record(_) => self.decode_struct(id),
             Shape::NamedTuple(tuple) => {
                 self.decode_named_tuple(tuple, node.children_call_user_code)
             }

@@ -5,7 +5,6 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import (
     TYPE_CHECKING,
     Any,
-    ClassVar,
     TypeGuard,
     TypeVar,
     get_args,
@@ -14,6 +13,9 @@ from typing import (
     overload,
 )
 
+from rune._defaults import _DefaultFactory
+from rune._fields import _collect_field_definitions
+from rune._sentinel import NODEFAULT
 from rune.rune import (
     _struct_copy,
     _struct_finalize,
@@ -56,42 +58,27 @@ _FLAG_DEFAULTS = {name: name in ("eq", "gc") for name in _FLAG_OPTIONS}
 _INVALID_RENAMED_CHARACTERS = frozenset(chr(code) for code in range(0x20)) | {"\\", '"'}
 
 
-class _NoDefault:
-    __slots__ = ()
-    _instance: ClassVar["_NoDefault | None"] = None
-
-    def __new__(cls) -> "_NoDefault":
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-        return cls._instance
-
-    def __repr__(self) -> str:
-        return "NODEFAULT"
-
-    def __reduce__(self) -> str:
-        return "NODEFAULT"
-
-
-NODEFAULT: Any = _NoDefault()
-
-
-class _DefaultFactory:
-    __slots__ = ("factory",)
-
-    def __init__(self, factory: Callable[[], Any]) -> None:
-        self.factory = factory
-
-    def __repr__(self) -> str:
-        return f"Factory({self.factory!r})"
-
-
 class Field:
-    __slots__ = ("default", "default_factory", "name")
+    __slots__ = ("alias", "default", "default_factory", "exclude", "exclude_if", "name")
 
-    def __init__(self, default: Any, default_factory: Any, name: str | None) -> None:
+    def __init__(
+        self,
+        default: Any = NODEFAULT,
+        default_factory: Any = NODEFAULT,
+        name: str | None = None,
+        *,
+        alias: str | None = None,
+        exclude: bool | None = None,
+        exclude_if: Callable[[Any], bool] | None = None,
+    ) -> None:
+        if default is not NODEFAULT and default_factory is not NODEFAULT:
+            raise TypeError("cannot specify both default and default_factory")
         self.default = default
         self.default_factory = default_factory
         self.name = name
+        self.alias = alias
+        self.exclude = exclude
+        self.exclude_if = exclude_if
 
     def __repr__(self) -> str:
         return (
@@ -232,48 +219,6 @@ def _simple_qualname(cls: type) -> str:
     return cls.__qualname__.rsplit(".<locals>.", 1)[-1]
 
 
-def _namespace_annotations(namespace: dict[str, Any]) -> dict[str, Any]:
-    annotations = namespace.get("__annotations__")
-    if annotations is not None:
-        if not isinstance(annotations, dict):
-            raise TypeError("__annotations__ must be a dict")
-        return annotations
-    if sys.version_info >= (3, 14):
-        import annotationlib
-
-        annotate = annotationlib.get_annotate_from_class_namespace(namespace)
-        if annotate is not None:
-            return annotationlib.call_annotate_function(annotate, annotationlib.Format.FORWARDREF)
-    return {}
-
-
-def _module_namespace(namespace: dict[str, Any]) -> dict[str, Any] | None:
-    module = sys.modules.get(namespace.get("__module__", ""))
-    return None if module is None else vars(module)
-
-
-def _is_class_var(annotation: Any, namespace: dict[str, Any]) -> bool:
-    if annotation is ClassVar:
-        return True
-    if type(annotation) is str:
-        for prefix in ("ClassVar", "typing.ClassVar"):
-            if annotation.startswith(prefix) and annotation[len(prefix) : len(prefix) + 1] in (
-                "",
-                "[",
-            ):
-                module_namespace = _module_namespace(namespace)
-                if module_namespace is None:
-                    return False
-                if prefix == "ClassVar":
-                    return module_namespace.get("ClassVar") is ClassVar
-                typing_module = module_namespace.get("typing")
-                if typing_module is None:
-                    return False
-                return typing_module.ClassVar is ClassVar
-        return False
-    return get_origin(annotation) is ClassVar
-
-
 def _check_default(name: str, value: Any) -> Any:
     if isinstance(value, Field):
         if value.default is not NODEFAULT:
@@ -294,7 +239,7 @@ def _check_default(name: str, value: Any) -> Any:
             )
         return _DefaultFactory(type(value))
     cls = type(value)
-    if isinstance(cls, StructMeta) and not cls.__struct_config__.frozen:
+    if hasattr(cls, "__rune_struct__") and not cls.__struct_config__.frozen:
         raise TypeError(
             f"Using a mutable struct object ({value!r}) as a default value is unsafe. "
             "Either configure a `default_factory` for this field, or set "
@@ -325,7 +270,7 @@ class _Builder:
             self.has_weakref = True
         if base.__dictoffset__:
             self.has_dict = True
-        if not isinstance(base, StructMeta):
+        if "__rune_struct__" not in base.__dict__:
             if base.__dictoffset__:
                 self.has_non_slots_bases = True
             for attribute in ("__init__", "__new__"):
@@ -362,19 +307,21 @@ class _Builder:
 
     def collect_fields(self, kw_only: bool) -> None:
         namespace = self.namespace
-        for name, annotation in _namespace_annotations(namespace).items():
-            if type(name) is not str:
-                raise TypeError("__annotations__ keys must be strings")
+
+        for definition in _collect_field_definitions(namespace):
+            name = definition.name
+
             if name in _FORBIDDEN_FIELD_NAMES:
                 raise TypeError(f"Cannot have a struct field named {name!r}")
-            if _is_class_var(annotation, namespace):
-                continue
+
             if name not in self.defaults:
                 self.slots.append(name)
+
             if kw_only:
                 self.keyword_only.add(name)
             else:
                 self.keyword_only.discard(name)
+
             value = namespace.pop(name, _MISSING)
             self.process_rename(name, value)
             self.defaults[name] = NODEFAULT if value is _MISSING else _check_default(name, value)
@@ -703,9 +650,8 @@ def _rebuild(cls: type, kwargs: dict[str, Any]) -> Any:
     return cls(**kwargs)
 
 
-class Struct(_StructMixin, metaclass=StructMeta):
+class _StructMethods:
     __slots__ = ()
-    __module__ = "rune"
 
     @property
     def __struct_fields__(self) -> tuple[str, ...]:
@@ -803,6 +749,11 @@ class Struct(_StructMixin, metaclass=StructMeta):
         return _rebuild, (cls, dict(zip(cls.__struct_fields__, values, strict=True)))
 
 
+class Struct(_StructMixin, _StructMethods, metaclass=StructMeta):
+    __slots__ = ()
+    __module__ = "rune"
+
+
 _root = Struct
 
 
@@ -852,7 +803,7 @@ def defstruct(
     return StructMeta(name, (_root,) if bases is None else bases, body, **options)
 
 
-def _struct_field_types(cls: StructMeta) -> Fields:
+def _struct_field_types(cls: type) -> Fields:
     cached = cls.__dict__.get("__rune_field_types__")
     if cached is not None:
         return cached
@@ -891,11 +842,11 @@ def resolve_namedtuple_fields(tp: Any) -> Fields:
     return tuple((name, _substitute(hint, mapping)) for name, hint in hints.items())
 
 
-def _is_struct_type(obj: Any) -> TypeGuard[StructMeta]:
-    return isinstance(obj, StructMeta) and obj is not Struct
+def _is_struct_type(obj: Any) -> TypeGuard[type]:
+    return isinstance(obj, type) and "__rune_struct__" in obj.__dict__ and obj is not Struct
 
 
-def _own_annotations(cls: StructMeta) -> dict[str, Any]:
+def _own_annotations(cls: type) -> dict[str, Any]:
     cached = cls.__dict__.get("__struct_annotations__")
     if cached is not None:
         return cached
@@ -936,7 +887,7 @@ def _base_mapping(base: Any, base_origin: type, mapping: TypeMapping) -> TypeMap
     }
 
 
-def _fields(cls: StructMeta, mapping: TypeMapping) -> dict[str, Any]:
+def _fields(cls: type, mapping: TypeMapping) -> dict[str, Any]:
     fields: dict[str, Any] = {}
     for base in cls.__dict__.get("__orig_bases__", cls.__bases__):
         base_origin = get_origin(base) or base

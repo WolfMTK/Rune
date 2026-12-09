@@ -9,8 +9,8 @@ use pyo3::{
 use crate::common::{
     aliases::{enter_type_alias, expand_type_alias, type_arg_or_any},
     classes::{
-        is_named_tuple_class, is_struct_class, named_tuple_field_pairs, parametrized_identity,
-        struct_field_pairs,
+        is_model_class, is_named_tuple_class, is_struct_class, model_field_pairs,
+        named_tuple_field_pairs, parametrized_identity, struct_field_pairs,
     },
     py_typing::{
         is_annotated_origin, is_final_origin, is_literal_origin, is_new_type, is_plain_class,
@@ -54,7 +54,9 @@ impl Validator {
         }
         let origin = type_origin(ty)?;
         let base = origin.as_ref().unwrap_or(ty);
-        if is_struct_class(base)? {
+        if is_model_class(base)? {
+            self.visit_record(base, ty, false, || model_field_pairs(ty, base))
+        } else if is_struct_class(base)? {
             self.visit_record(base, ty, false, || struct_field_pairs(ty, base))
         } else if is_typeddict_class(base)? {
             self.visit_record(base, ty, true, || plain_field_pairs(ty))

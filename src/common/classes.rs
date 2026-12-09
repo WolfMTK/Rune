@@ -10,18 +10,36 @@ use pyo3::{
 
 use crate::{
     common::{
+        model::{ModelInfo, own_model_info},
         py_typing::{
             origin_or_self, resolve_generic_fields, resolve_namedtuple_fields, struct_field_types,
-            struct_meta, type_args, typing_generic_alias,
+            type_args, typing_generic_alias,
         },
         r#struct::{StructInfo, own_info},
     },
-    constants::GENERATED_NAMEDTUPLE_PREFIX,
+    constants::{GENERATED_NAMEDTUPLE_PREFIX, MODEL_INFO_ATTRIBUTE, STRUCT_INFO_ATTRIBUTE},
 };
 
-pub(crate) fn is_struct_class(candidate: &Bound<'_, PyAny>) -> PyResult<bool> {
-    candidate.is_instance(struct_meta(candidate.py())?)
+pub(crate) fn has_own_struct_info(candidate: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let Ok(class) = candidate.cast::<PyType>() else {
+        return Ok(false);
+    };
+    Ok(own_info(class)?.is_some())
 }
+
+pub(crate) fn is_struct_class(candidate: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if has_own_struct_info(candidate)? {
+        return Ok(true);
+    }
+    let Ok(class) = candidate.cast::<PyType>() else {
+        return Ok(false);
+    };
+    let py = candidate.py();
+    Ok(class
+        .getattr_opt(intern!(py, STRUCT_INFO_ATTRIBUTE))?
+        .is_some_and(|info| info.is_instance_of::<StructInfo>()))
+}
+
 pub(crate) fn is_named_tuple_class(candidate: &Bound<'_, PyAny>) -> PyResult<bool> {
     let py = candidate.py();
     let Ok(class) = candidate.cast::<PyType>() else {
@@ -35,10 +53,12 @@ pub(crate) fn is_named_tuple_class(candidate: &Bound<'_, PyAny>) -> PyResult<boo
     };
     Ok(fields.is_instance_of::<PyTuple>() && candidate.hasattr(intern!(py, "_field_defaults"))?)
 }
-pub(crate) fn struct_class<'py>(ty: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+
+pub(crate) fn record_class<'py>(ty: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
     let candidate = origin_or_self(ty)?;
-    Ok(is_struct_class(&candidate)?.then_some(candidate))
+    Ok((is_struct_class(&candidate)? || is_model_class(&candidate)?).then_some(candidate))
 }
+
 pub(crate) fn struct_info<'py>(class: &Bound<'py, PyAny>) -> PyResult<Bound<'py, StructInfo>> {
     let info = match class.cast::<PyType>() {
         Ok(ty) => own_info(ty)?,
@@ -49,14 +69,67 @@ pub(crate) fn struct_info<'py>(class: &Bound<'py, PyAny>) -> PyResult<Bound<'py,
         Err(err) => err,
     })
 }
-pub(crate) fn class_tag<'py>(class: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let info = struct_info(class)?;
-    Ok(info
-        .get()
-        .tag
-        .as_ref()
-        .map(|tag| tag.bind(class.py()).clone()))
+
+pub(crate) fn has_own_model_info(candidate: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let Ok(class) = candidate.cast::<PyType>() else {
+        return Ok(false);
+    };
+
+    Ok(own_model_info(class)?.is_some())
 }
+
+pub(crate) fn is_model_class(candidate: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if has_own_model_info(candidate)? {
+        return Ok(true);
+    }
+
+    let Ok(class) = candidate.cast::<PyType>() else {
+        return Ok(false);
+    };
+
+    let py = candidate.py();
+
+    Ok(class
+        .getattr_opt(intern!(py, MODEL_INFO_ATTRIBUTE))?
+        .is_some_and(|info| info.is_instance_of::<ModelInfo>()))
+}
+
+pub(crate) fn model_info<'py>(class: &Bound<'py, PyAny>) -> PyResult<Bound<'py, ModelInfo>> {
+    let info = match class.cast::<PyType>() {
+        Ok(ty) => own_model_info(ty)?,
+        Err(_) => None,
+    };
+
+    info.ok_or_else(|| match class.repr() {
+        Ok(repr) => PyValueError::new_err(format!("Type '{repr}' isn't fully defined")),
+        Err(err) => err,
+    })
+}
+
+pub(crate) fn model_field_pairs<'py>(
+    ty: &Bound<'py, PyAny>,
+    class: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = ty.py();
+
+    if class.is(ty) {
+        let info = model_info(class)?;
+        return info.get().field_types(py, || {
+            class.call_method0(intern!(py, "__rune_field_types__"))
+        });
+    }
+
+    resolve_generic_fields(py)?.call1((ty,))
+}
+
+pub(crate) fn class_tag<'py>(class: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    Ok(
+        crate::common::structures::layout::RecordSettings::of_class(class)?
+            .tag
+            .map(|tag| tag.into_bound(class.py())),
+    )
+}
+
 pub(crate) fn struct_field_pairs<'py>(
     ty: &Bound<'py, PyAny>,
     class: &Bound<'py, PyAny>,
@@ -70,9 +143,11 @@ pub(crate) fn struct_field_pairs<'py>(
     }
     resolve_generic_fields(py)?.call1((ty,))
 }
+
 pub(crate) fn named_tuple_field_pairs<'py>(ty: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     resolve_namedtuple_fields(ty.py())?.call1((ty,))
 }
+
 pub(crate) fn parametrized_identity(
     class: &Bound<'_, PyAny>,
     ty: &Bound<'_, PyAny>,
@@ -91,14 +166,7 @@ pub(crate) fn parametrized_identity(
     identity.push(']');
     Ok(identity)
 }
-pub(crate) fn has_default_call(class: &Bound<'_, PyAny>) -> PyResult<bool> {
-    let py = class.py();
-    let call = intern!(py, "__call__");
-    Ok(class
-        .get_type()
-        .getattr(call)?
-        .is(&py.get_type::<PyType>().getattr(call)?))
-}
+
 pub(crate) fn check_instantiable_alias(ty: &Bound<'_, PyAny>) -> PyResult<bool> {
     let py = ty.py();
     Ok(ty.get_type().is(typing_generic_alias(py)?)

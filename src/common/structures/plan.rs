@@ -15,7 +15,7 @@ use crate::{
     common::{
         aliases::type_arg_or_any,
         cache::{enum_cache, literal_cache},
-        classes::{is_named_tuple_class, struct_class},
+        classes::{is_named_tuple_class, record_class},
         defaults::plain_default,
         py_typing::{
             date, datetime, decimal_type, deque, enum_type, frozendict, is_annotated_origin,
@@ -24,7 +24,7 @@ use crate::{
             timedelta, type_args, type_origin, uuid,
         },
         reader::kind,
-        r#struct,
+        runtime,
         structures::{
             compiler::Compiler,
             enums::{
@@ -32,7 +32,7 @@ use crate::{
                 Insertion, Primitive, Scalar, Shape, UnionKind,
             },
             errors::Fail,
-            layout::StructSettings,
+            layout::RecordSettings,
         },
         types::{
             ConstraintSetId, Decoded, FieldValues, Length, NodeId, Outcome, RuneMap, TagIndex,
@@ -75,9 +75,9 @@ impl Plan {
         &self.constraint_sets[id]
     }
 
-    pub(crate) fn struct_plan(&self, id: NodeId) -> &StructPlan {
+    pub(crate) fn record_plan(&self, id: NodeId) -> &RecordPlan {
         match &self.nodes[id].shape {
-            Shape::Struct(plan) => plan,
+            Shape::Record(plan) => plan,
             _ => unreachable!("tagged union members are always structs"),
         }
     }
@@ -531,7 +531,8 @@ pub(crate) enum GcMode {
     Scan,
 }
 
-pub(crate) struct StructPlan {
+pub(crate) struct RecordPlan {
+    pub(crate) is_model: bool,
     pub(crate) target: Py<PyAny>,
     pub(crate) fields: Vec<FieldPlan>,
     pub(crate) slot_by_name: RuneMap<Box<str>, usize>,
@@ -546,7 +547,7 @@ pub(crate) struct StructPlan {
     pub(crate) tag_index: Option<TagIndex>,
 }
 
-impl StructPlan {
+impl RecordPlan {
     pub(crate) fn slot_of(&self, key: &str, expected_slot: usize) -> Option<usize> {
         match self.fields.get(expected_slot) {
             Some(field) if short_str_eq(&field.name, key) => Some(expected_slot),
@@ -591,7 +592,7 @@ impl StructPlan {
         instance: Bound<'py, PyAny>,
     ) -> Decoded<'py> {
         let Constructor::Direct {
-            info,
+            layout,
             alias,
             post_init,
             ..
@@ -599,44 +600,54 @@ impl StructPlan {
         else {
             unreachable!("direct decoding requires a direct constructor")
         };
-        let info = info.get();
+
+        let layout = layout.get();
         let mut should_untrack = !matches!(self.gc_mode, GcMode::AlwaysTracked);
+
         for (index, field) in self.fields.iter().enumerate() {
-            if let Some(value) = r#struct::borrow_slot(&instance, info.offsets[index]) {
+            if let Some(value) = runtime::borrow_slot(&instance, layout.offsets[index]) {
                 if matches!(self.gc_mode, GcMode::Scan)
                     && should_untrack
-                    && r#struct::may_be_tracked(value.as_ptr())
+                    && runtime::may_be_tracked(value.as_ptr())
                 {
                     should_untrack = false;
                 }
                 continue;
             }
+
             if field.is_required {
                 return Err(Fail::missing_field(&field.name));
             }
-            let value = info.produce_default(py, index)?.ok_or_else(|| {
+
+            let value = layout.produce_default(py, index)?.ok_or_else(|| {
                 PyTypeError::new_err(format!("Missing required field `{}`", field.name))
             })?;
+
             if matches!(self.gc_mode, GcMode::Scan)
                 && should_untrack
-                && r#struct::may_be_tracked(value.as_ptr())
+                && runtime::may_be_tracked(value.as_ptr())
             {
                 should_untrack = false;
             }
-            r#struct::write_slot(&instance, info.offsets[index], value);
+
+            runtime::write_slot(&instance, layout.offsets[index], value);
         }
+
         if let Some(alias) = alias {
             let _ = instance.setattr(intern!(py, "__orig_class__"), alias);
         }
+
         if should_untrack {
-            r#struct::untrack(&instance);
+            runtime::untrack(&instance);
         }
+
         if let Some(post_init) = post_init {
             post_init
                 .bind(py)
                 .call1((&instance,))
                 .map_err(|err| Fail::from_hook(py, err))?;
         }
+
         Ok(instance)
     }
 
@@ -647,7 +658,7 @@ impl StructPlan {
         values: FieldValues<'py>,
     ) -> Decoded<'py> {
         let Constructor::Direct {
-            info,
+            layout,
             class,
             alias,
             post_init,
@@ -655,21 +666,21 @@ impl StructPlan {
         else {
             return self.instantiate_by_call(py, values);
         };
-        let info = info.get();
-        let instance = r#struct::allocate(class.bind(py))?;
+        let layout = layout.get();
+        let instance = runtime::allocate(class.bind(py))?;
         for (index, (field, value)) in self.fields.iter().zip(values).enumerate() {
             let value = match value {
                 Some(value) => value,
-                None => info.produce_default(py, index)?.ok_or_else(|| {
+                None => layout.produce_default(py, index)?.ok_or_else(|| {
                     PyTypeError::new_err(format!("Missing required field `{}`", field.name))
                 })?,
             };
-            r#struct::write_slot(&instance, info.offsets[index], value);
+            runtime::write_slot(&instance, layout.offsets[index], value);
         }
         if let Some(alias) = alias {
             let _ = instance.setattr(intern!(py, "__orig_class__"), alias);
         }
-        let instance = r#struct::finish(instance, info, false)?;
+        let instance = runtime::finish(instance, layout, false)?;
         if let Some(post_init) = post_init {
             post_init
                 .bind(py)
@@ -829,8 +840,8 @@ pub(crate) fn union_kind(ty: &Bound<'_, PyAny>) -> PyResult<UnionKind> {
         };
     } else if is_new_type(ty)? {
         return union_kind(&new_type_supertype(ty)?);
-    } else if let Some(class) = struct_class(ty)? {
-        return Ok(if StructSettings::of_class(&class)?.array_like {
+    } else if let Some(class) = record_class(ty)? {
+        return Ok(if RecordSettings::of_class(&class)?.array_like {
             Array
         } else {
             Dict

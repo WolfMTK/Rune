@@ -8,7 +8,7 @@ use pyo3::{
 
 use crate::common::{
     aliases::{resolve_type_aliases, union_contains_any, union_members},
-    classes::struct_class,
+    classes::record_class,
     macros::reject_union_if,
     py_typing::{
         is_enum_class, is_plain_class, is_type, is_typeddict_class, is_unset_type, origin_or_self,
@@ -16,7 +16,7 @@ use crate::common::{
     raw::raw_type,
     structures::{
         enums::UnionKind,
-        layout::StructSettings,
+        layout::RecordSettings,
         plan::{is_plain_or_typeddict, union_kind},
         validator::Validator,
     },
@@ -78,8 +78,8 @@ pub(crate) fn ensure_union_is_unambiguous(ty: &Bound<'_, PyAny>) -> PyResult<()>
     let mut options: Vec<UnionOption<'_>> = members
         .into_iter()
         .map(|option| {
-            struct_class(&option)?
-                .map(|class| StructSettings::of_class(&class))
+            record_class(&option)?
+                .map(|class| RecordSettings::of_class(&class))
                 .transpose()
                 .map(|settings| (option, settings))
         })
@@ -212,7 +212,7 @@ fn ensure_union_structs_are_valid(
     ty: &Bound<'_, PyAny>,
     options: &[UnionOption<'_>],
 ) -> PyResult<()> {
-    let structs: Vec<&StructSettings> = options
+    let structs: Vec<&RecordSettings> = options
         .iter()
         .filter_map(|(_, settings)| settings.as_ref())
         .collect();

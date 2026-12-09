@@ -26,7 +26,7 @@ pub(crate) fn with_path(mut message: String, reversed_path: &[PathSegment]) -> S
             PathSegment::Index(index) => {
                 let _ = write!(message, "[{index}]");
             }
-            PathSegment::Ellipsis => message.push_str("[...]"),
+            PathSegment::MappingKey(_) | PathSegment::Ellipsis => message.push_str("[...]"),
             PathSegment::DictKey => {}
         }
     }
@@ -38,7 +38,7 @@ fn rendered_len(segment: &PathSegment) -> usize {
     match segment {
         PathSegment::Key(key) => 1 + key.len(),
         PathSegment::Index(index) => 2 + index.checked_ilog10().map_or(1, |d| d as usize + 1),
-        PathSegment::Ellipsis => 5,
+        PathSegment::MappingKey(_) | PathSegment::Ellipsis => 5,
         PathSegment::DictKey => 0,
     }
 }

@@ -283,8 +283,8 @@ def _collect_model_fields(
     for base in reversed(bases):
         inherited = base.__dict__.get("__model_fields__", {})
 
-        for name, info in inherited.items():
-            fields[name] = info.copy()
+        for name in base.__dict__.get("__rune_model_local_fields__", ()):
+            fields[name] = inherited[name].copy()
 
     for definition in definitions:
         name = definition.name

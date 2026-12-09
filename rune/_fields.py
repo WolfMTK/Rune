@@ -83,7 +83,10 @@ def _is_class_var(
 
 
 def _is_field_descriptor(value: Any) -> bool:
-    return callable(value) or hasattr(value, "__get__")
+    return callable(value) or any(
+        hasattr(type(value), method)
+        for method in ("__get__", "__set__", "__delete__", "__set_name__")
+    )
 
 
 def _collect_field_definitions(

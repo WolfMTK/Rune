@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Annotated, Any, ClassVar, get_args, get_origin, get_type_hints
@@ -11,7 +11,7 @@ except ImportError:
     from inspect import get_annotations
 
 from rune._defaults import _DefaultFactory
-from rune._fields import _collect_field_definitions, get_namespace_annotations
+from rune._fields import _collect_field_definitions, _is_field_descriptor, get_namespace_annotations
 from rune._sentinel import MISSING as _MISSING
 from rune._sentinel import NODEFAULT
 from rune.fields import FieldInfo, _build_model_signature, _collect_model_fields, _is_computed_field
@@ -50,16 +50,39 @@ class _ClassOptions:
     weakref: Any
 
 
+def _model_base_order(bases: tuple[type, ...]) -> tuple[type, ...]:
+    if len(bases) == 1:
+        return bases[0].__mro__
+
+    sequences = [list(base.__mro__) for base in bases] + [list(bases)]
+    order = []
+    while sequences:
+        for sequence in sequences:
+            owner = sequence[0]
+            if all(owner not in other[1:] for other in sequences):
+                break
+        else:
+            raise TypeError("Cannot create a consistent method resolution order")
+        order.append(owner)
+        for sequence in sequences:
+            if sequence[0] is owner:
+                sequence.pop(0)
+        sequences = [sequence for sequence in sequences if sequence]
+    return tuple(order)
+
+
 class _ModelClassBuilder:
     def __init__(
         self,
         metaclass: type,
+        new_class: Callable[..., type],
         name: str,
         bases: tuple[type, ...],
         namespace: dict[str, Any],
         struct_options: dict[str, Any],
     ) -> None:
         self.metaclass = metaclass
+        self.new_class = new_class
         self.name = name
         self.bases = bases
         self.namespace = namespace
@@ -82,18 +105,18 @@ class _ModelClassBuilder:
         self.validate_namespace()
         self.private_annotations = get_namespace_annotations(self.namespace).copy()
         self.bases = self.prepare_bases()
+        self.base_order = _model_base_order(self.bases)
         original_order = self.prepare_namespace()
         self.field_infos = self.namespace["__rune_model_field_infos__"]
         self.field_order = self.namespace["__rune_model_field_order__"]
         self.build_layout(original_order)
-        self.built = self.build_options()
         self.layout.construct_slots(
             self.built.weakref,
             self.built.dict_,
             self.built.hash_cache,
         )
         self.prepare_class_metadata()
-        self.model_cls = type.__new__(
+        self.model_cls = self.new_class(
             self.metaclass,
             self.name,
             self.bases,
@@ -111,7 +134,7 @@ class _ModelClassBuilder:
         return self.model_cls
 
     def create_root(self) -> type:
-        model_cls = type.__new__(
+        model_cls = self.new_class(
             self.metaclass,
             self.name,
             self.bases,
@@ -148,7 +171,8 @@ class _ModelClassBuilder:
         inherited_class_vars = {
             name
             for base in self.bases
-            for name, annotation in getattr(base, "__annotations__", {}).items()
+            for owner in base.__mro__
+            for name, annotation in getattr(owner, "__annotations__", {}).items()
             if self._looks_like_class_var(annotation)
         }
 
@@ -171,7 +195,7 @@ class _ModelClassBuilder:
             if isinstance(value, (_StructField, FieldInfo)):
                 raise TypeError(f"Field {name!r} requires a type annotation")
 
-            if callable(value) or hasattr(value, "__get__"):
+            if _is_field_descriptor(value):
                 continue
 
             raise TypeError(
@@ -208,10 +232,15 @@ class _ModelClassBuilder:
             self.namespace,
         ).warn_shadowed_attributes(definitions)
         self._validate_field_annotations(definitions)
-        field_infos = _collect_model_fields(self.bases, definitions)
+        field_infos = _collect_model_fields(self.base_order, definitions)
 
         for name in field_infos:
-            self.namespace.pop(name, None)
+            if name in self.namespace and name not in self.local_fields:
+                raise TypeError(f"Attribute {name!r} conflicts with an inherited model field")
+
+        self.field_values = {
+            name: self.namespace.pop(name) for name in self.local_fields if name in self.namespace
+        }
 
         self.namespace["__rune_model_field_infos__"] = field_infos
         self.namespace["__rune_model_field_order__"] = tuple(field_infos)
@@ -228,6 +257,10 @@ class _ModelClassBuilder:
         for base in reversed(self.bases):
             self.layout.collect_base(base)
 
+        for owner in reversed(self.base_order):
+            self.layout.collect_base_fields(owner)
+
+        self.built = self.build_options()
         layout_order = tuple(
             sorted(
                 original_order,
@@ -237,6 +270,7 @@ class _ModelClassBuilder:
         self.layout.collect_fields(
             field_infos=self.field_infos,
             field_order=layout_order,
+            field_values=self.field_values,
             kw_only=bool(self.struct_options.pop("kw_only", False)),
         )
         self.fields, self.defaults, self.positional = self.layout.construct_fields()
@@ -326,6 +360,13 @@ class _ModelClassBuilder:
 
     def prepare_class_metadata(self) -> None:
         model_fields = {name: self.field_infos[name].copy() for name in self.field_order}
+        aliases = {name: info.alias for name, info in model_fields.items() if info.alias}
+        used_aliases = set()
+        for name, alias in aliases.items():
+            if alias in used_aliases or (alias != name and alias in model_fields):
+                raise TypeError(f"Alias {alias!r} for field {name!r} conflicts with another field")
+            used_aliases.add(alias)
+
         computed_fields = [
             name
             for base in self.bases
@@ -336,9 +377,7 @@ class _ModelClassBuilder:
         )
         metadata = {
             "__model_fields__": MappingProxyType(model_fields),
-            "__model_aliases__": MappingProxyType(
-                {name: info.alias for name, info in model_fields.items() if info.alias}
-            ),
+            "__model_aliases__": MappingProxyType(aliases),
             "__model_field_exclude__": frozenset(
                 name for name, info in model_fields.items() if info.exclude
             ),
@@ -388,34 +427,26 @@ class _ModelClassBuilder:
         )
 
     def run_init_subclass(self) -> None:
-        if not self.bases:
-            return
-
-        for owner in self.bases[0].__mro__:
-            namespace = type.__getattribute__(owner, "__dict__")
-            hook = namespace.get("__rune_init_subclass__")
-
-            if hook is None:
-                continue
-
-            if isinstance(hook, classmethod):
-                init_subclass = hook.__get__(None, self.model_cls)
-            else:
-                init_subclass = hook
-
-            init_subclass()
-            return
+        super(self.model_cls, self.model_cls).__rune_init_subclass__()
 
     def _merge_config(self) -> dict[str, Any]:
         config = dict(_DEFAULT_MODEL_CONFIG)
 
-        for base in reversed(self.bases):
-            if (base_config := getattr(base, "model_config", None)) is None:
+        for base in reversed(self.base_order):
+            base_config = base.__dict__.get("model_config")
+            if base_config is None:
                 continue
 
             if not isinstance(base_config, Mapping):
                 raise TypeError(f"{base.__name__}.model_config must be a mapping")
 
+            if len(self.bases) > 1 and "__rune_local_config__" in base.__dict__:
+                base_config = {
+                    key: value
+                    for key, value in base_config.items()
+                    if key in base.__rune_local_config__
+                    or value != base.__rune_initial_config__.get(key, _MISSING)
+                }
             config |= base_config
 
         if not isinstance(
@@ -424,7 +455,9 @@ class _ModelClassBuilder:
         ):
             raise TypeError("model_config must be a mapping")
 
+        self.namespace["__rune_local_config__"] = dict(owner_config)
         config |= owner_config
+        self.namespace["__rune_initial_config__"] = config.copy()
         invalid = next(
             (key for key in _DEFAULT_MODEL_CONFIG if type(config[key]) is not bool),
             None,
@@ -557,6 +590,10 @@ class _ModelLayoutBuilder:
             if value is not None:
                 self.options.flags[name] = value
 
+    def collect_base_fields(self, base: type) -> None:
+        if "__rune_class_layout__" not in base.__dict__:
+            return
+
         fields = base.__dict__.get("__model_layout_fields__")
         encode_fields = base.__dict__.get("__model_layout_encode_fields__")
         positional = base.__dict__.get("__model_layout_positional__")
@@ -572,6 +609,8 @@ class _ModelLayoutBuilder:
             raise TypeError("BaseModel base class has no model field metadata")
 
         for index, (name, encode_name) in enumerate(zip(fields, encode_fields, strict=True)):
+            if name not in base.__dict__.get("__rune_model_local_fields__", ()):
+                continue
             info = field_infos[name]
             self.defaults[name] = _get_layout_default(info)
 
@@ -582,11 +621,14 @@ class _ModelLayoutBuilder:
 
             if name != encode_name:
                 self.renamed[name] = encode_name
+            else:
+                self.renamed.pop(name, None)
 
     def collect_fields(
         self,
         field_infos: Mapping[str, FieldInfo],
         field_order: tuple[str, ...],
+        field_values: Mapping[str, Any],
         kw_only: bool,
     ) -> None:
         for name in field_order:
@@ -603,7 +645,7 @@ class _ModelLayoutBuilder:
             else:
                 self.keyword_only.discard(name)
 
-            value = self.namespace.get(name, _MISSING)
+            value = field_values.get(name, _MISSING)
             self._process_rename(name, value)
             self.defaults[name] = _get_layout_default(info)
 

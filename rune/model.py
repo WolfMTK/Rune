@@ -87,6 +87,7 @@ class BaseModelMeta(type):
     ) -> Any:
         return _ModelClassBuilder(
             metaclass=cls,
+            new_class=super().__new__,
             name=name,
             bases=bases,
             namespace=namespace,

@@ -3,16 +3,20 @@ use json::writer::{write_float, write_integer};
 
 use crate::{
     common::{
-        reader::{Key, PooledString, Reader, Text, kind, owned_string},
+        reader::{Key, PooledString, Reader, RecordKey, Text, kind, owned_string},
         structures::{
             cursor::Cursor,
             enums::{Scalar, Token, Value},
+            layout::JsonKey,
         },
         writer::{Writer, recycle_buffer, take_buffer},
     },
     exceptions::ParseError,
     json,
-    json::{helpers::plain_prefix, writer::write_escaped},
+    json::{
+        helpers::plain_prefix,
+        writer::{write_escaped, write_escaped_reserved},
+    },
 };
 
 pub(crate) struct JsonWriter {
@@ -29,7 +33,42 @@ impl Default for JsonWriter {
     }
 }
 
+impl JsonKey {
+    #[inline(always)]
+    fn matches_prefix(&self, input: &[u8]) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if self.len <= 16
+            && let (Some(a), Some(b)) = (input.first_chunk::<16>(), self.padded.first_chunk::<16>())
+        {
+            use std::arch::x86_64::*;
+            unsafe {
+                let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                    _mm_loadu_si128(a.as_ptr().cast()),
+                    _mm_loadu_si128(b.as_ptr().cast()),
+                )) as u32;
+                return mask.trailing_ones() as usize >= self.len;
+            }
+        }
+        input.starts_with(&self.padded[..self.len])
+    }
+}
+
 impl JsonWriter {
+    #[inline(always)]
+    fn begin_field(&mut self, key: &JsonKey, extra: usize) {
+        self.out.reserve(key.padded.len() + extra + 1);
+        if self.needs_separator {
+            json::writer::push_byte_reserved(&mut self.out, b',');
+        }
+        let end = self.out.len() + key.len;
+        if let Ok(block) = <&[u8; 16]>::try_from(&*key.padded) {
+            self.out.extend_from_slice(block);
+            self.out.truncate(end);
+        } else {
+            self.out.extend_from_slice(&key.padded);
+        }
+    }
+
     #[inline(always)]
     fn begin_value(&mut self) {
         if self.needs_separator {
@@ -180,17 +219,20 @@ impl Writer for JsonWriter {
     }
 
     #[inline(always)]
-    fn write_key_bytes(&mut self, name: &str, encoded: Option<&[u8]>) {
+    fn write_key_bytes(&mut self, name: &str, encoded: Option<&JsonKey>) {
         let Some(bytes) = encoded else {
             self.write_key_unescaped(name);
             return;
         };
-        self.out.reserve(bytes.len() + 1);
-        if self.needs_separator {
-            json::writer::push_byte_reserved(&mut self.out, b',');
-        }
-        json::writer::push_bytes_reserved(&mut self.out, bytes);
+        self.begin_field(bytes, 0);
         self.needs_separator = false;
+    }
+
+    #[inline(always)]
+    fn write_string_field(&mut self, _name: &str, key: &JsonKey, value: &str) {
+        self.begin_field(key, value.len() + 2);
+        write_escaped_reserved(&mut self.out, value);
+        self.needs_separator = true;
     }
 
     #[inline(always)]
@@ -274,7 +316,7 @@ pub(crate) struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     pub(crate) fn new(input: &'a [u8], max_depth: usize) -> Result<Self, ParseError> {
-        let text = std::str::from_utf8(input)
+        let text = super::utf8::from_utf8(input)
             .map_err(|err| ParseError::syntax("Invalid UTF-8", err.valid_up_to()))?;
         Ok(Self {
             text,
@@ -289,7 +331,36 @@ impl<'a> Parser<'a> {
         ParseError::syntax(&format!("JSON is malformed: {message}"), self.position)
     }
 
+    #[inline(always)]
     pub(super) fn skip_whitespace(&mut self) {
+        if matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.position += 1;
+            if matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+                #[cfg(target_arch = "x86_64")]
+                if let Some(block) = self.rest().first_chunk::<16>() {
+                    let mut spaces = super::helpers::leading_spaces(block);
+                    self.position += spaces;
+                    if spaces == 16
+                        && let Some(next) = self.rest().first_chunk::<16>()
+                    {
+                        spaces = super::helpers::leading_spaces(next);
+                        self.position += spaces;
+                    }
+                    if spaces < 16 && !matches!(self.peek(), Some(b'\t' | b'\n' | b'\r')) {
+                        return;
+                    }
+                }
+                self.skip_whitespace_run();
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn skip_whitespace_run(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        if self.rest().len() >= 32 && is_x86_feature_detected!("avx2") {
+            self.position += unsafe { super::helpers::whitespace_prefix(self.rest()) };
+        }
         while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.peek() {
             self.position += 1;
         }
@@ -352,7 +423,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_keyword(&mut self, word: &str, value: Scalar<'a>) -> Result<Scalar<'a>, ParseError> {
+    fn parse_keyword<T>(&mut self, word: &str, value: T) -> Result<T, ParseError> {
         let rest = self.rest();
         if rest.starts_with(word.as_bytes()) {
             self.position += word.len();
@@ -404,6 +475,13 @@ impl<'a> Parser<'a> {
 
     #[inline(always)]
     fn scan_number(&mut self) -> Result<ScannedNumber, ParseError> {
+        self.scan_number_with_magnitude::<true>()
+    }
+
+    #[inline(always)]
+    fn scan_number_with_magnitude<const MAGNITUDE: bool>(
+        &mut self,
+    ) -> Result<ScannedNumber, ParseError> {
         let start = self.position;
         let negative = self.consume(b'-');
         if negative && !matches!(self.peek(), Some(b'0'..=b'9')) {
@@ -413,7 +491,12 @@ impl<'a> Parser<'a> {
             });
         }
         let digits_start = self.position;
-        let magnitude = self.parse_integer_digits()?;
+        let magnitude = if MAGNITUDE {
+            self.parse_integer_digits()?
+        } else {
+            self.skip_digits()?;
+            None
+        };
         if self.bytes[digits_start] == b'0' && self.position - digits_start > 1 {
             return Err(self.error("invalid number"));
         }
@@ -440,6 +523,21 @@ impl<'a> Parser<'a> {
         let safe = rest.len().min(19);
         let mut digits = 0;
         let mut value = 0u64;
+        if rest.get(1).is_some_and(u8::is_ascii_digit)
+            && let Some(first) = rest
+                .first_chunk::<8>()
+                .and_then(super::helpers::eight_digits)
+        {
+            value = first;
+            digits = 8;
+            if let Some(second) = rest[8..]
+                .first_chunk::<8>()
+                .and_then(super::helpers::eight_digits)
+            {
+                value = value * 100_000_000 + second;
+                digits = 16;
+            }
+        }
         while digits < safe && rest[digits].is_ascii_digit() {
             value = value * 10 + u64::from(rest[digits] - b'0');
             digits += 1;
@@ -478,15 +576,62 @@ impl<'a> Parser<'a> {
     }
 
     #[inline(always)]
+    fn next_object_key(&mut self, index: usize) -> Result<bool, ParseError> {
+        match self.rest() {
+            [b',', b'"', ..] if index != 0 => self.position += 1,
+            [b',', b' ', b'"', ..] if index != 0 => self.position += 2,
+            [b'}', ..] => {
+                self.position += 1;
+                return Ok(false);
+            }
+            [b'"', ..] if index == 0 => {}
+            #[cfg(target_arch = "x86_64")]
+            [b',', b'\n', rest @ ..] if index != 0 && rest.len() >= 16 => {
+                let spaces = super::helpers::leading_spaces(rest.first_chunk().unwrap());
+                self.position += 2 + spaces;
+                if self.peek() != Some(b'"') {
+                    self.skip_whitespace();
+                    if self.peek() == Some(b'}') {
+                        return Err(self.error("trailing comma in object"));
+                    }
+                }
+            }
+            _ => {
+                if !self.next_element(
+                    index,
+                    b'}',
+                    "expected ',' or '}'",
+                    "trailing comma in object",
+                )? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    #[inline(always)]
     fn parse_key(&mut self) -> Result<Text<'a>, ParseError> {
         match self.peek() {
             Some(b'"') => {}
             None => return Err(self.error("truncated")),
             Some(_) => return Err(self.error("object keys must be strings")),
         }
-        let key = self.parse_string()?;
-        self.skip_whitespace();
-        self.expect(b':', "expected ':'")?;
+        let key = if let Some((value, ascii)) = self.plain_string() {
+            self.position += value.len() + 2;
+            if ascii {
+                Text::BorrowedAscii(value)
+            } else {
+                Text::Borrowed(value)
+            }
+        } else {
+            self.parse_string()?
+        };
+        if !self.consume(b':') {
+            self.skip_whitespace();
+            self.expect(b':', "expected ':'")?;
+        }
+        self.position += usize::from(self.peek() == Some(b' '));
         Ok(key)
     }
 
@@ -513,29 +658,45 @@ impl<'a> Parser<'a> {
         self.parse_escaped(first, ascii)
     }
 
-    #[cold]
     #[inline(never)]
     fn parse_escaped(&mut self, first: &'a str, mut ascii: bool) -> Result<Text<'a>, ParseError> {
-        let mut out = owned_string(first.len() + 8);
+        let mut out = owned_string(first.len() + 64);
         out.push_str(first);
         loop {
             self.position += 1;
             let escaped = self.parse_escape()?;
             ascii &= escaped.is_ascii();
             out.push(escaped);
+            if self.peek() == Some(b'\\') {
+                continue;
+            }
             let start = self.position;
-            let (prefix, plain_ascii) = plain_prefix(self.rest());
-            ascii &= plain_ascii;
-            self.position += prefix;
-            out.push_str(&self.text[start..self.position]);
+            if let Some(block) = self.rest().first_chunk::<16>()
+                && let (prefix @ 0..=15, plain_ascii) = super::helpers::scan_plain_16(block)
+            {
+                out.reserve(16);
+                let len = out.len();
+                unsafe {
+                    let dst = out.as_mut_vec();
+                    std::ptr::copy_nonoverlapping(block.as_ptr(), dst.as_mut_ptr().add(len), 16);
+                    dst.set_len(len + prefix);
+                }
+                self.position += prefix;
+                ascii &= plain_ascii;
+            } else {
+                let (prefix, plain_ascii) = plain_prefix(self.rest());
+                ascii &= plain_ascii;
+                self.position += prefix;
+                out.push_str(&self.text[start..self.position]);
+            }
             match self.peek() {
                 None => return Err(self.error("truncated")),
                 Some(b'"') => {
                     self.position += 1;
                     return Ok(if ascii {
-                        Text::OwnedAscii(PooledString(Some(Box::new(out))))
+                        Text::OwnedAscii(PooledString(Some(out)))
                     } else {
-                        Text::Owned(PooledString(Some(Box::new(out))))
+                        Text::Owned(PooledString(Some(out)))
                     });
                 }
                 Some(b'\\') => {}
@@ -544,6 +705,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(always)]
     fn parse_escape(&mut self) -> Result<char, ParseError> {
         let Some(byte) = self.peek() else {
             return Err(self.error("truncated"));
@@ -563,6 +725,7 @@ impl<'a> Parser<'a> {
         })
     }
 
+    #[inline(always)]
     fn parse_unicode_escape(&mut self) -> Result<char, ParseError> {
         let high = self.parse_hex_quad()?;
         let code = match high {
@@ -589,19 +752,137 @@ impl<'a> Parser<'a> {
         Ok(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))
     }
 
+    #[inline(always)]
     fn parse_hex_quad(&mut self) -> Result<u32, ParseError> {
+        const HEX: [u32; 256] = {
+            let mut table = [u32::MAX; 256];
+            let mut n = 0;
+            while n < 16 {
+                if n < 10 {
+                    table[48 + n] = n as u32;
+                } else {
+                    table[55 + n] = n as u32;
+                    table[87 + n] = n as u32;
+                }
+                n += 1;
+            }
+            table
+        };
         let invalid = || self.error("invalid character in unicode escape");
-        let value =
-            self.rest()
-                .get(..4)
-                .ok_or_else(invalid)?
-                .iter()
-                .try_fold(0, |value, &byte| {
-                    let digit = char::from(byte).to_digit(16).ok_or_else(invalid)?;
-                    Ok(value * 16 + digit)
-                })?;
+        let bytes = self.rest().first_chunk::<4>().ok_or_else(invalid)?;
+        let value = (HEX[bytes[0] as usize] << 12)
+            | (HEX[bytes[1] as usize] << 8)
+            | (HEX[bytes[2] as usize] << 4)
+            | HEX[bytes[3] as usize];
+        if value > 0xffff {
+            return Err(invalid());
+        }
         self.position += 4;
         Ok(value)
+    }
+
+    #[inline(always)]
+    fn skip_string(&mut self) -> Result<(), ParseError> {
+        self.position += 1;
+        loop {
+            while let Some(block) = self.rest().first_chunk::<16>() {
+                let count = super::helpers::scan_plain_16(block).0;
+                self.position += count;
+                if count < 16 {
+                    break;
+                }
+            }
+            if self.rest().len() < 16 {
+                self.position += plain_prefix(self.rest()).0;
+            }
+            match self.peek() {
+                Some(b'"') => {
+                    self.position += 1;
+                    return Ok(());
+                }
+                Some(b'\\') => {
+                    self.position += 1;
+                    self.parse_escape()?;
+                }
+                None => return Err(self.error("truncated")),
+                Some(_) => return Err(self.error("invalid character")),
+            }
+        }
+    }
+
+    fn skip_container<const MAP: bool>(&mut self) -> Result<(), ParseError> {
+        self.position += 1;
+        self.enter()?;
+        let (close, separator, trailing) = if MAP {
+            (b'}', "expected ',' or '}'", "trailing comma in object")
+        } else {
+            (b']', "expected ',' or ']'", "trailing comma in array")
+        };
+        let mut index = 0;
+        loop {
+            match self.rest() {
+                [b',', b'"', ..] if index != 0 => self.position += 1,
+                [byte, ..] if *byte == close => {
+                    self.position += 1;
+                    break;
+                }
+                [b'"', ..] if index == 0 => {}
+                _ if !self.next_element(index, close, separator, trailing)? => break,
+                _ => {}
+            }
+            if MAP {
+                match self.peek() {
+                    Some(b'"') => self.skip_string()?,
+                    None => return Err(self.error("truncated")),
+                    Some(_) => return Err(self.error("object keys must be strings")),
+                }
+                if !self.consume(b':') {
+                    self.skip_whitespace();
+                    self.expect(b':', "expected ':'")?;
+                }
+                self.skip_whitespace();
+            }
+            self.skip_payload()?;
+            index += 1;
+        }
+        self.leave();
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn skip_payload(&mut self) -> Result<(), ParseError> {
+        match self.peek() {
+            Some(b'{') => self.skip_container::<true>(),
+            Some(b'[') => self.skip_container::<false>(),
+            Some(b'"') => self.skip_string(),
+            Some(b'n') => self.parse_keyword("null", ()),
+            Some(b't') => self.parse_keyword("true", ()),
+            Some(b'f') => self.parse_keyword("false", ()),
+            Some(b'-' | b'0'..=b'9') => {
+                #[cfg(target_arch = "x86_64")]
+                if let Some(block) = self.rest().first_chunk::<16>()
+                    && block[0].is_ascii_digit()
+                {
+                    let count = super::helpers::digit_prefix(block);
+                    if count < 16
+                        && (block[0] != b'0' || count == 1)
+                        && matches!(block[count], b',' | b'}' | b']')
+                    {
+                        self.position += count;
+                        return Ok(());
+                    }
+                }
+                match self.number.take() {
+                    Some(number) if number.start == self.position => self.position = number.end,
+                    _ => {
+                        self.scan_number_with_magnitude::<false>()?;
+                    }
+                }
+                Ok(())
+            }
+            None => Err(self.error("truncated")),
+            Some(_) => Err(self.error("invalid character")),
+        }
     }
 }
 impl<'a> Reader<'a> for Parser<'a> {
@@ -642,6 +923,24 @@ impl<'a> Reader<'a> for Parser<'a> {
         }
     }
 
+    #[inline(always)]
+    fn plain_string(&self) -> Option<(&'a str, bool)> {
+        let [b'"', bytes @ ..] = self.rest() else {
+            return None;
+        };
+        let (mut len, mut ascii) = super::helpers::scan_plain_16(bytes.first_chunk()?);
+        if len == 16 {
+            let (next, plain) = super::helpers::scan_plain_16(bytes[16..].first_chunk()?);
+            len += next;
+            ascii &= plain;
+        }
+        if len == 32 || bytes[len] != b'"' {
+            return None;
+        }
+        let start = self.position + 1;
+        Some((&self.text[start..start + len], ascii))
+    }
+
     fn read_scalar(&mut self) -> Result<Scalar<'a>, ParseError> {
         self.parse_scalar()
     }
@@ -654,6 +953,21 @@ impl<'a> Reader<'a> for Parser<'a> {
     #[inline(always)]
     fn read_integer(&mut self) -> Result<Option<Scalar<'a>>, ParseError> {
         self.skip_whitespace();
+        if let [first @ b'1'..=b'9', rest @ ..] = self.rest()
+            && !rest.get(6).is_some_and(u8::is_ascii_digit)
+        {
+            let mut n = i64::from(*first - b'0');
+            for (index, &b) in rest.iter().take(9).enumerate() {
+                match b {
+                    b'0'..=b'9' => n = n * 10 + i64::from(b - b'0'),
+                    b',' | b'}' | b']' => {
+                        self.position += index + 1;
+                        return Ok(Some(Scalar::Int(n)));
+                    }
+                    _ => break,
+                }
+            }
+        }
         if matches!(self.peek(), Some(b'-' | b'0'..=b'9')) {
             return self.parse_number().map(Some);
         }
@@ -682,15 +996,26 @@ impl<'a> Reader<'a> for Parser<'a> {
         self.skip_whitespace();
     }
 
+    #[inline(always)]
     fn read_value(&mut self) -> Result<Value<'a>, ParseError> {
         self.skip_whitespace();
-        if self.consume(b'[') {
-            Ok(Value::Array(None))
-        } else if self.consume(b'{') {
-            Ok(Value::Map(None))
-        } else {
-            self.parse_scalar().map(Value::Scalar)
+        match self.peek() {
+            Some(b'[') => {
+                self.position += 1;
+                Ok(Value::Array(None))
+            }
+            Some(b'{') => {
+                self.position += 1;
+                Ok(Value::Map(None))
+            }
+            _ => self.parse_scalar().map(Value::Scalar),
         }
+    }
+
+    #[inline(always)]
+    fn skip_value(&mut self) -> Result<(), ParseError> {
+        self.skip_whitespace();
+        self.skip_payload()
     }
 
     fn open_array(&mut self) -> Result<Option<usize>, ParseError> {
@@ -712,20 +1037,52 @@ impl<'a> Reader<'a> for Parser<'a> {
     }
 
     #[inline(always)]
+    fn start_json_key(&mut self, index: usize) -> Result<bool, ParseError> {
+        self.next_object_key(index)
+    }
+
+    fn read_json_key(&mut self) -> Result<Text<'a>, ParseError> {
+        self.parse_key()
+    }
+
+    #[inline(always)]
     fn next_key(
         &mut self,
         _len: Option<usize>,
         index: usize,
     ) -> Result<Option<Key<'a>>, ParseError> {
-        if self.next_element(
-            index,
-            b'}',
-            "expected ',' or '}'",
-            "trailing comma in object",
-        )? {
+        if self.next_object_key(index)? {
             self.parse_key().map(|key| Some(Key::Text(key)))
         } else {
             Ok(None)
         }
+    }
+
+    #[inline(always)]
+    fn next_record_key(
+        &mut self,
+        _len: Option<usize>,
+        index: usize,
+        expected_json_key: Option<&JsonKey>,
+        next_required: Option<(usize, &JsonKey)>,
+    ) -> Result<Option<RecordKey<'a>>, ParseError> {
+        if !self.next_object_key(index)? {
+            return Ok(None);
+        }
+        if let Some(expected) = expected_json_key
+            && expected.matches_prefix(self.rest())
+        {
+            self.position += expected.len;
+            self.position += usize::from(self.peek() == Some(b' '));
+            return Ok(Some(RecordKey::Expected));
+        }
+        if let Some((slot, required)) = next_required
+            && required.matches_prefix(self.rest())
+        {
+            self.position += required.len;
+            self.position += usize::from(self.peek() == Some(b' '));
+            return Ok(Some(RecordKey::Required(slot)));
+        }
+        Ok(Some(RecordKey::Other(Key::Text(self.parse_key()?))))
     }
 }

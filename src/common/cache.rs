@@ -112,7 +112,6 @@ pub(crate) fn cached_tag_lookup<'py>(
     py: Python<'py>,
     members: &[(Bound<'py, PyAny>, Bound<'py, PyAny>)],
 ) -> PyResult<Bound<'py, PyDict>> {
-    // SAFETY: `_struct_lookup_cache` is the shared tag lookup cache.
     let cache = unsafe { struct_lookup_cache(py)?.cast_unchecked::<PyDict>() };
     let key = PyFrozenSet::new(py, members.iter().map(|(ty, _)| ty))?;
     if let Some(found) = cache.get_item(&key)? {

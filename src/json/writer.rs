@@ -20,7 +20,21 @@ pub(crate) fn push_byte_reserved(out: &mut Vec<u8>, byte: u8) {
 pub(crate) fn push_bytes_reserved(out: &mut Vec<u8>, bytes: &[u8]) {
     let len = out.len();
     unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().add(len), bytes.len());
+        let dst = out.as_mut_ptr().add(len);
+        let src = bytes.as_ptr();
+        match bytes.len() {
+            4..=7 => {
+                std::ptr::copy_nonoverlapping(src, dst, 4);
+                let end = bytes.len() - 4;
+                std::ptr::copy_nonoverlapping(src.add(end), dst.add(end), 4);
+            }
+            8..=16 => {
+                std::ptr::copy_nonoverlapping(src, dst, 8);
+                let end = bytes.len() - 8;
+                std::ptr::copy_nonoverlapping(src.add(end), dst.add(end), 8);
+            }
+            _ => std::ptr::copy_nonoverlapping(src, dst, bytes.len()),
+        }
         out.set_len(len + bytes.len());
     }
 }
@@ -69,9 +83,47 @@ fn write_with_exponent_minus_five(out: &mut Vec<u8>, text: &[u8], is_negative: b
 
 #[inline(always)]
 pub(crate) fn write_escaped(out: &mut Vec<u8>, value: &str) {
+    out.reserve(value.len() + 2);
+    write_escaped_reserved(out, value);
+}
+
+#[inline(always)]
+pub(crate) fn write_escaped_reserved(out: &mut Vec<u8>, value: &str) {
     let bytes = value.as_bytes();
-    out.reserve(bytes.len() + 2);
-    out.push(b'\x22');
+    push_byte_reserved(out, b'"');
+    if (16..=32).contains(&bytes.len())
+        && super::helpers::scan_plain_16(bytes.first_chunk().unwrap()).0 == 16
+        && super::helpers::scan_plain_16(bytes.last_chunk().unwrap()).0 == 16
+    {
+        let offset = bytes.len() - 16;
+        unsafe {
+            let dst = out.as_mut_ptr().add(out.len());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 16);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr().add(offset), dst.add(offset), 16);
+            out.set_len(out.len() + bytes.len());
+        }
+        push_byte_reserved(out, b'"');
+        return;
+    }
+    if (4..8).contains(&bytes.len()) {
+        let first = u32::from_le_bytes(*bytes.first_chunk().unwrap());
+        let last = u32::from_le_bytes(*bytes.last_chunk().unwrap());
+        let pair = u64::from(first) | (u64::from(last) << 32);
+        if super::helpers::special_byte_mask(pair) == 0 {
+            push_bytes_reserved(out, bytes);
+            push_byte_reserved(out, b'"');
+            return;
+        }
+    } else if (8..16).contains(&bytes.len()) {
+        let mut pair = [0; 16];
+        pair[..8].copy_from_slice(&bytes[..8]);
+        pair[8..].copy_from_slice(&bytes[bytes.len() - 8..]);
+        if super::helpers::scan_plain_16(&pair).0 == 16 {
+            push_bytes_reserved(out, bytes);
+            push_byte_reserved(out, b'"');
+            return;
+        }
+    }
     let mut start = 0;
     loop {
         let (prefix, _) = plain_prefix(&bytes[start..]);
@@ -84,7 +136,7 @@ pub(crate) fn write_escaped(out: &mut Vec<u8>, value: &str) {
         write_escape_sequence(out, bytes[end]);
         start = end + 1;
     }
-    out.push(b'\x22');
+    push_byte_reserved(out, b'"');
 }
 
 fn write_escape_sequence(out: &mut Vec<u8>, byte: u8) {

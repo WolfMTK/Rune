@@ -1,9 +1,12 @@
 use pyo3::{
-    Bound, PyAny, PyResult, Python,
+    Bound, PyAny, PyErr, PyResult, Python,
     exceptions::PyKeyError,
     intern,
     prelude::PyDictMethods,
-    types::{PyAnyMethods, PyDict, PyString, PyStringMethods, PyTuple, PyTupleMethods, PyType},
+    types::{
+        PyAnyMethods, PyBool, PyDict, PyInt, PyString, PyStringMethods, PyTuple, PyTupleMethods,
+        PyType,
+    },
 };
 use smallvec::{SmallVec, smallvec};
 
@@ -11,7 +14,7 @@ use crate::common::{
     failure::LengthRule,
     naming::type_name_of,
     py_typing::type_origin,
-    reader::{Key, Reader, Text, kind},
+    reader::{Key, Reader, RecordKey, Text, kind},
     runtime,
     structures::{
         converter::{
@@ -22,7 +25,7 @@ use crate::common::{
         enums::{Constructor, PathSegment, Scalar, Shape},
         errors::{Fail, non_text_key},
         plan::{FieldDecode, FieldPlan, RecordPlan},
-        values::string_from_read_text,
+        values::{string_from_parts, string_from_read_text},
     },
     types::{Decoded, FieldValues, Length, NodeId, Outcome},
 };
@@ -79,7 +82,9 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
             let len = self.wire.enter_map()?;
             if matches!(plan.constructor, Constructor::Direct { .. }) {
                 match self.fill_direct(len, plan, 0) {
-                    Ok(instance) => return plan.finish_direct(self.py, instance),
+                    Ok((instance, present)) => {
+                        return plan.finish_direct(self.py, instance, present);
+                    }
                     Err(fail) if fail.is_syntax() => return Err(fail),
                     Err(_) => self.wire.restore(start),
                 }
@@ -104,10 +109,31 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
     #[inline(always)]
     pub(crate) fn decode_node_hint(&mut self, id: NodeId, hint: FieldDecode) -> Decoded<'py> {
         match hint {
-            FieldDecode::Str | FieldDecode::OptionalStr if self.wire.peek_kind()? == kind::STR => {
+            FieldDecode::Str | FieldDecode::OptionalStr => {
+                if let Some((text, ascii)) = self.wire.plain_string() {
+                    self.wire.position += text.len() + 2;
+                    return Ok(string_from_parts(self.py, text, ascii)?.into_any());
+                }
+                if self.wire.peek_kind()? != kind::STR {
+                    return self.decode_node(id);
+                }
                 let text = self.wire.read_string()?;
                 Ok(string_from_read_text(self.py, &text)?.into_any())
             }
+            FieldDecode::Enum => {
+                let node = self.plan.node(id);
+                let Shape::Enum(members) = &node.shape else {
+                    unreachable!()
+                };
+                if let Some((text, _)) = self.wire.plain_string()
+                    && let Some(value) = members.members.get_str(text)
+                {
+                    self.wire.position += text.len() + 2;
+                    return Ok(value.bind(self.py).clone());
+                }
+                self.decode_enum(node.ty.bind(self.py), members)
+            }
+            FieldDecode::DateTime => self.decode_datetime(self.plan.node(id).accepted_kinds),
             FieldDecode::Int => {
                 if let Some(scalar) = self.wire.read_integer()? {
                     return match scalar {
@@ -164,36 +190,49 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
         len: Option<usize>,
         plan: &RecordPlan,
         first_index: usize,
-    ) -> Decoded<'py> {
+    ) -> Outcome<(Bound<'py, PyAny>, u64)> {
         let Constructor::Direct { layout, class, .. } = &plan.constructor else {
             unreachable!("direct decoding requires a direct constructor")
         };
         let layout = layout.get();
         let instance = runtime::allocate(class.bind(self.py))?;
+        let mut present = 0u64;
         let mut index = first_index;
         let mut next_slot = 0;
-        while let Some(key) = self.wire.next_key(len, index)? {
-            let key = match key {
-                Key::Text(key) => key,
-                Key::Value(found) => {
-                    return Err(non_text_key(found));
-                }
+        loop {
+            let next = plan.fields.get(next_slot);
+            let expected_key = next.and_then(|field| field.json_key.as_ref());
+            let required = next
+                .and_then(|field| field.next_required)
+                .and_then(|slot| plan.fields[slot].json_key.as_ref().map(|key| (slot, key)));
+            let Some(key) = self
+                .wire
+                .next_record_key(len, index, expected_key, required)?
+            else {
+                break;
             };
-            match plan.slot_of_ordered(&key, next_slot) {
-                Some(slot) => {
-                    next_slot = slot + 1;
-                    let value = self.decode_field(&plan.fields[slot])?;
-                    runtime::write_slot(&instance, layout.offsets[slot], value);
+            let slot = match key {
+                RecordKey::Expected => next_slot,
+                RecordKey::Required(slot) => slot,
+                RecordKey::Other(Key::Text(key)) => {
+                    let Some(slot) = plan.slot_of(&key, next_slot) else {
+                        plan.check_unknown_key(&key)?;
+                        self.skip()?;
+                        index += 1;
+                        continue;
+                    };
+                    slot
                 }
-                None => {
-                    plan.check_unknown_key(&key)?;
-                    self.skip()?;
-                }
-            }
+                RecordKey::Other(Key::Value(found)) => return Err(non_text_key(found)),
+            };
+            next_slot = slot + 1;
+            let value = self.decode_field(&plan.fields[slot])?;
+            runtime::write_slot(&instance, layout.offsets[slot], value);
+            present |= 1u64.rotate_left(slot as u32);
             index += 1;
         }
         self.wire.leave();
-        Ok(instance)
+        Ok((instance, present))
     }
 
     #[inline(always)]
@@ -214,14 +253,7 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
             }
             Ok(())
         })?;
-        let missing = plan
-            .fields
-            .iter()
-            .zip(&values)
-            .find(|(field, value)| field.is_required && value.is_none());
-        if let Some((field, _)) = missing {
-            return Err(Fail::missing_field(&field.name));
-        }
+        check_required_fields(plan, &values)?;
         self.wire.leave();
         Ok(values)
     }
@@ -292,6 +324,70 @@ fn record_class<'py>(py: Python<'py>, plan: &RecordPlan) -> PyResult<Bound<'py, 
     }
     let target = plan.target.bind(py);
     Ok(type_origin(target)?.unwrap_or_else(|| target.clone()))
+}
+
+struct PreparedModel<'py> {
+    class: Bound<'py, PyAny>,
+    record: Bound<'py, PyDict>,
+    fields_set: Bound<'py, PyAny>,
+    extras: Bound<'py, PyDict>,
+}
+
+impl<'py> PreparedModel<'py> {
+    fn new(dict: &Bound<'py, PyDict>, plan: &RecordPlan) -> PyResult<Self> {
+        let py = dict.py();
+        let class = record_class(py, plan)?;
+        let (record, fields_set, extras) = class
+            .call_method1(intern!(py, "__rune_prepare_input__"), (dict,))?
+            .extract()?;
+        Ok(Self {
+            class,
+            record,
+            fields_set,
+            extras,
+        })
+    }
+
+    fn finish(self, instance: &Bound<'py, PyAny>, strict: bool) -> PyResult<()> {
+        let py = instance.py();
+        let state = instance.getattr(intern!(py, "__dict__"))?;
+        state.set_item(intern!(py, "__rune_fields_set__"), self.fields_set)?;
+        if !self.extras.is_empty() {
+            state.set_item(intern!(py, "__rune_extra__"), self.extras)?;
+        }
+        self.class
+            .call_method1(intern!(py, "__rune_validate_fields__"), (instance, strict))?;
+        Ok(())
+    }
+}
+
+fn check_required_fields(plan: &RecordPlan, values: &FieldValues<'_>) -> Outcome<()> {
+    for (field, value) in plan.fields.iter().zip(values) {
+        if field.is_required && value.is_none() {
+            return Err(Fail::missing_field(&field.name));
+        }
+    }
+    Ok(())
+}
+
+fn strict_int_error(value: &Bound<'_, PyAny>, field: &str) -> Fail {
+    fn build_error(value: &Bound<'_, PyAny>, field: &str) -> PyResult<PyErr> {
+        let py = value.py();
+        let message = "Input should be a valid integer";
+        let detail = PyDict::new(py);
+        detail.set_item("type", "int_type")?;
+        detail.set_item("loc", (field,))?;
+        detail.set_item("msg", message)?;
+        detail.set_item("input", value)?;
+        Ok(crate::exceptions::validation_error(
+            py,
+            (message, vec![detail.unbind()]),
+        ))
+    }
+
+    match build_error(value, field) {
+        Ok(error) | Err(error) => error.into(),
+    }
 }
 
 fn as_dict<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
@@ -418,64 +514,68 @@ impl<'p, 'py> ObjectConverter<'p, 'py> {
         tag_read: bool,
     ) -> Decoded<'py> {
         let plan = self.plan.record_plan(self.base(member));
-        let py = self.py;
-        let prepared = if plan.is_model {
-            let class = record_class(py, plan)?;
-            let (record, fields, extras): (
-                Bound<'py, PyDict>,
-                Bound<'py, PyAny>,
-                Bound<'py, PyDict>,
-            ) = class
-                .call_method1(intern!(py, "__rune_prepare_input__"), (dict,))?
-                .extract()?;
-            Some((class, record, fields, extras))
-        } else {
-            None
-        };
-        let dict = prepared.as_ref().map_or(dict, |(_, record, _, _)| record);
-        let values = self.nested(|this| {
-            let mut values: FieldValues<'py> = smallvec![None; plan.fields.len()];
-            for (key, value) in dict.iter() {
-                let Ok(key) = key.cast_exact::<PyString>() else {
-                    return Err(Fail::invalid("Expected `str`".to_owned()).at(PathSegment::DictKey));
-                };
-                let key = key.to_str()?;
-                if let Some(&slot) = plan.slot_by_name.get(key) {
-                    let converted = this
-                        .convert(&value, plan.fields[slot].node)
-                        .map_err(|fail| fail.at(PathSegment::Key(key.to_owned())))?;
+        let prepared = plan
+            .is_model
+            .then(|| PreparedModel::new(dict, plan))
+            .transpose()?;
+        let record = prepared.as_ref().map_or(dict, |model| &model.record);
+        let values = self.nested(|this| this.convert_record_fields(record, plan, tag_read))?;
+        let instance = plan.instantiate(self.py, values)?;
+        if let Some(model) = prepared {
+            model.finish(&instance, self.strict)?;
+        }
+        self.constrain(member, instance)
+    }
+
+    fn convert_record_fields(
+        &mut self,
+        record: &Bound<'py, PyDict>,
+        plan: &RecordPlan,
+        tag_read: bool,
+    ) -> Outcome<FieldValues<'py>> {
+        let mut values: FieldValues<'py> = smallvec![None; plan.fields.len()];
+        for (key, value) in record.iter() {
+            let Ok(key) = key.cast_exact::<PyString>() else {
+                return Err(Fail::invalid("Expected `str`".to_owned()).at(PathSegment::DictKey));
+            };
+            let key = key.to_str()?;
+            match plan.slot_by_name.get(key) {
+                Some(&slot) => {
+                    let field = &plan.fields[slot];
+                    let converted = self.convert_record_field(field, &value, key, plan.is_model)?;
                     values[slot] = Some(converted);
-                } else if plan.tag.is_some() && key == plan.tag_field {
-                    if !tag_read {
-                        this.check_tag(&value, plan, PathSegment::Key(plan.tag_field.clone()))?;
-                    }
-                } else {
-                    plan.check_unknown_key(key)?;
                 }
+                None if plan.tag.is_some() && key == plan.tag_field => {
+                    if !tag_read {
+                        self.check_tag(&value, plan, PathSegment::Key(key.to_owned()))?;
+                    }
+                }
+                None => plan.check_unknown_key(key)?,
             }
-            Ok(values)
-        })?;
-        if let Some(field) = plan
-            .fields
-            .iter()
-            .zip(&values)
-            .find_map(|(field, value)| (field.is_required && value.is_none()).then_some(field))
-        {
-            return Err(Fail::missing_field(&field.name));
         }
-        let value = plan.instantiate(self.py, values)?;
-        if let Some((class, _, fields, extras)) = prepared {
-            let state = value.getattr(intern!(py, "__dict__"))?;
-            state.set_item(intern!(py, "__rune_fields_set__"), fields)?;
-            if !extras.is_empty() {
-                state.set_item(intern!(py, "__rune_extra__"), extras)?;
+        check_required_fields(plan, &values)?;
+        Ok(values)
+    }
+
+    fn convert_record_field(
+        &mut self,
+        field: &FieldPlan,
+        value: &Bound<'py, PyAny>,
+        key: &str,
+        is_model: bool,
+    ) -> Decoded<'py> {
+        let failure = match self.convert(value, field.node) {
+            Ok(converted) => return Ok(converted),
+            Err(failure) => failure,
+        };
+
+        if is_model && self.strict && matches!(field.hint, FieldDecode::Int) {
+            let is_integer = value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>();
+            if !is_integer && failure.is_validation(self.py) {
+                return Err(strict_int_error(value, key));
             }
-            class.call_method1(
-                intern!(py, "__rune_validate_fields__"),
-                (&value, self.strict),
-            )?;
         }
-        self.constrain(member, value)
+        Err(failure.at(PathSegment::Key(key.to_owned())))
     }
 
     pub(crate) fn convert_other(&mut self, obj: &Bound<'py, PyAny>, id: NodeId) -> Decoded<'py> {

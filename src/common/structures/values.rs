@@ -18,7 +18,19 @@ use crate::{
 };
 
 #[inline(always)]
+#[allow(clippy::undocumented_unsafe_blocks)]
 pub(crate) fn py_string_value<'a, 'py>(value: &'a Bound<'py, PyString>) -> PyResult<&'a str> {
+    #[cfg(not(any(GraalPy, PyPy, Py_3_14)))]
+    unsafe {
+        let ptr = value.as_ptr();
+        if ffi::PyUnicode_IS_COMPACT_ASCII(ptr) != 0 {
+            let bytes = std::slice::from_raw_parts(
+                ffi::PyUnicode_DATA(ptr).cast::<u8>(),
+                ffi::PyUnicode_GET_LENGTH(ptr) as usize,
+            );
+            return Ok(std::str::from_utf8_unchecked(bytes));
+        }
+    }
     value.to_str()
 }
 
@@ -35,14 +47,40 @@ pub(crate) fn string_from_read_text<'py>(
     string_from_parts(py, text, text.is_ascii())
 }
 
+#[inline(never)]
+fn short_unicode<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyString>> {
+    let mut chars = [0u16; 64];
+    let mut n = 0;
+    for ch in text.chars() {
+        if ch as u32 > 0xffff {
+            return Ok(PyString::new(py, text));
+        }
+        chars[n] = ch as u16;
+        n += 1;
+    }
+    unsafe {
+        let value = Bound::from_owned_ptr_or_err(py, ffi::PyUnicode_New(n as isize, 0xffff))?
+            .cast_into_unchecked::<PyString>();
+        std::ptr::copy_nonoverlapping(
+            chars.as_ptr(),
+            ffi::PyUnicode_DATA(value.as_ptr()).cast(),
+            n,
+        );
+        Ok(value)
+    }
+}
+
 #[inline(always)]
 #[allow(clippy::undocumented_unsafe_blocks)]
-fn string_from_parts<'py>(
+pub(crate) fn string_from_parts<'py>(
     py: Python<'py>,
     text: &str,
     ascii: bool,
 ) -> PyResult<Bound<'py, PyString>> {
     if !ascii {
+        if text.len() <= 64 && matches!(text.as_bytes().first(), Some(0xc4..=0xef)) {
+            return short_unicode(py, text);
+        }
         return Ok(PyString::new(py, text));
     }
     unsafe {

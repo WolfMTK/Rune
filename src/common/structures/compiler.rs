@@ -26,7 +26,9 @@ use crate::{
                 AbstractContainer, ArrayOutput, BytesType, Constraint, ConstraintSubject,
                 Constructor, Insertion, Primitive, Shape,
             },
-            layout::{Field, RecordLayout, RecordSettings, TupleLayout, own_class_layout},
+            layout::{
+                Field, RecordLayout, RecordSettings, TupleLayout, encode_key, own_class_layout,
+            },
             plan::{
                 ArrayPlan, ConstraintSet, EnumPlan, FieldDecode, FieldPlan, GcMode, LiteralPlan,
                 Node, RecordPlan, TuplePlan, UnionMember, UnionPlan,
@@ -231,7 +233,7 @@ impl<'py> Compiler<'py> {
         forbid_unknown_fields: bool,
         tag_index: Option<TagIndex>,
     ) -> PyResult<RecordPlan> {
-        let fields = fields
+        let mut fields = fields
             .into_vec()
             .into_iter()
             .map(|field| {
@@ -244,11 +246,21 @@ impl<'py> Compiler<'py> {
                     is_required: field.default.is_none(),
                     default: None,
                     name: field.name,
+                    next_required: None,
+                    json_key: field.json_key,
                     key: field.key,
                 })
             })
             .collect::<PyResult<Vec<_>>>()?;
 
+        let mut required = None;
+        for (slot, field) in fields.iter_mut().enumerate().rev() {
+            if field.is_required {
+                required = Some(slot);
+            } else {
+                field.next_required = required;
+            }
+        }
         let slot_by_name: RuneMap<Box<str>, usize> = fields
             .iter()
             .enumerate()
@@ -282,6 +294,7 @@ impl<'py> Compiler<'py> {
             fields,
             has_str_tag,
             tag,
+            json_tag_key: tag_index.as_ref().and_then(|_| encode_key(&tag_field)),
             tag_field,
             array_like,
             forbid_unknown_fields,
@@ -502,8 +515,8 @@ impl<'py> Compiler<'py> {
 
     fn record(&mut self, member: &TaggedMember<'py>) -> PyResult<RecordPlan> {
         let ty = &member.ty;
-        let layout = RecordLayout::load(ty, &member.class)?;
-        let tag_index = if layout.settings.tag.is_some() {
+        let (fields, settings) = RecordLayout::load_fields(ty, &member.class)?;
+        let tag_index = if settings.tag.is_some() {
             self.build_tag_index(std::slice::from_ref(member))?
         } else {
             None
@@ -511,11 +524,11 @@ impl<'py> Compiler<'py> {
         self.record_from_fields(
             ty,
             &member.class,
-            layout.fields,
-            layout.settings.tag,
-            layout.settings.tag_field,
-            layout.settings.array_like,
-            layout.settings.forbid_unknown_fields,
+            fields.into_boxed_slice(),
+            settings.tag,
+            settings.tag_field,
+            settings.array_like,
+            settings.forbid_unknown_fields,
             tag_index,
         )
     }
@@ -538,6 +551,8 @@ impl<'py> Compiler<'py> {
                     node,
                     hint,
                     name: key.to_str()?.into(),
+                    next_required: None,
+                    json_key: None,
                     key: key.unbind(),
                     is_required,
                     default: (!is_required).then(|| default.unbind()),
@@ -568,6 +583,7 @@ impl<'py> Compiler<'py> {
             has_str_tag: false,
             tag: None,
             tag_field: String::new(),
+            json_tag_key: None,
             array_like: false,
             forbid_unknown_fields: false,
             constructor,

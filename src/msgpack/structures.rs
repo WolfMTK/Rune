@@ -125,7 +125,7 @@ impl<'a> Parser<'a> {
                 std::str::from_utf8_unchecked(bytes)
             })));
         }
-        std::str::from_utf8(bytes)
+        crate::json::utf8::from_utf8(bytes)
             .map(Text::Borrowed)
             .map(Some)
             .map_err(|_| self.error("Invalid UTF-8 in string"))
@@ -200,8 +200,12 @@ impl<'a> Reader<'a> for Parser<'a> {
         self.parse_scalar(tag).map(Some)
     }
 
+    #[inline(always)]
     fn read_value(&mut self) -> Result<Value<'a>, ParseError> {
         let tag = self.read_u8()?;
+        if let Some(text) = self.read_string(tag)? {
+            return Ok(Value::Scalar(Scalar::Str(text)));
+        }
         Ok(match self.read_container(tag)? {
             Some(Container::Array(len)) => Value::Array(Some(len)),
             Some(Container::Map(len)) => Value::Map(Some(len)),

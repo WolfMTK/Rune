@@ -272,9 +272,18 @@ pub(crate) fn construct<'a, 'py: 'a>(
         write_slot(&object, layout.offsets[index], value.to_owned());
     }
 
+    let mut next = given;
     for (name, value) in keywords {
+        if layout
+            .names
+            .get(next)
+            .is_some_and(|field| field.as_ptr() == name.as_ptr())
+        {
+            write_slot(&object, layout.offsets[next], value.to_owned());
+            next += 1;
+            continue;
+        }
         let name = name.to_owned();
-
         let Some(index) = find_layout_field(layout, &name)? else {
             return Err(PyTypeError::new_err(format!(
                 "Unexpected keyword argument '{name}'"
@@ -290,7 +299,7 @@ pub(crate) fn construct<'a, 'py: 'a>(
         write_slot(&object, layout.offsets[index], value.to_owned());
     }
 
-    for index in given..layout.len() {
+    for index in next..layout.len() {
         if read_slot(&object, layout.offsets[index]).is_some() {
             continue;
         }

@@ -161,8 +161,17 @@ pub(crate) fn datetime_from_text<'py>(py: Python<'py>, text: &str) -> Outcome<Bo
     let parsed = datetime_format::parse_datetime(text)
         .ok_or_else(|| Fail::invalid("Invalid RFC3339 datetime".to_owned()))?;
     let time = parsed.time;
+    let utc;
+    let fixed_offset;
     let tzinfo = match time.offset_minutes {
-        Some(minutes) => Some(fixed_timezone(py, minutes)?),
+        Some(0) => {
+            utc = PyTzInfo::utc(py)?;
+            Some(&*utc)
+        }
+        Some(minutes) => {
+            fixed_offset = fixed_timezone(py, minutes)?;
+            Some(&fixed_offset)
+        }
         None => None,
     };
     let value = PyDateTime::new(
@@ -174,7 +183,7 @@ pub(crate) fn datetime_from_text<'py>(py: Python<'py>, text: &str) -> Outcome<Bo
         time.minute,
         time.second,
         time.microsecond,
-        tzinfo.as_ref(),
+        tzinfo,
     )?;
     Ok(value.into_any())
 }
@@ -217,6 +226,7 @@ pub(crate) fn temporal_text_into(
     }
 }
 
+#[inline]
 pub(crate) fn datetime_text_into(
     obj: &Bound<'_, PyAny>,
     buf: &mut datetime_format::TextBuf<'_>,

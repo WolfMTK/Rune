@@ -28,6 +28,10 @@ pub(crate) struct Converter<'p, 'py, W> {
     pub(crate) in_key: bool,
     pub(crate) wire: W,
     pub(crate) keys: KeyCache,
+    pub(super) object_misses: u8,
+    pub(super) string_misses: u8,
+    pub(super) objects: Vec<Option<super::any::ObjectSpan<'py>>>,
+    pub(super) strings: Vec<Option<super::any::StringSpan<'py>>>,
     pub(crate) items: SmallVec<[Bound<'py, PyAny>; 32]>,
 }
 
@@ -49,7 +53,11 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
             owner_view: None,
             in_key: false,
             wire,
-            keys: KeyCache,
+            keys: KeyCache::default(),
+            object_misses: 0,
+            string_misses: 0,
+            objects: Vec::new(),
+            strings: Vec::new(),
             items: SmallVec::new(),
         }
     }

@@ -18,6 +18,7 @@ from rune._builder import (
     _DEFAULT_MODEL_CONFIG,
     _ModelClassBuilder,
 )
+from rune._conversion import _BUILTIN_SCALARS
 from rune._sentinel import MISSING as _MISSING
 from rune._sentinel import NODEFAULT
 from rune.exceptions import ValidationError
@@ -27,7 +28,7 @@ from rune.fields import (
     _normalize_field_filter,
 )
 from rune.meta import Meta
-from rune.rune import convert, force_setattr
+from rune.rune import _ModelValidator, convert, force_setattr
 from rune.struct import (
     StructConfig,
     _is_default,
@@ -39,6 +40,8 @@ from rune.validators import AfterValidator, _meta_error_detail
 
 def _initialize_private_attributes(instance: Any) -> None:
     private_attributes = type(instance).__model_private_attributes__
+    if not private_attributes:
+        return
     private_values = instance.__dict__.setdefault(
         "__rune_private__",
         {},
@@ -117,7 +120,6 @@ def _class_cache(cls: type, name: str) -> dict[Any, Any]:
     return cache
 
 
-# TODO: Move to the meta module and create an abstract class for typing
 class BaseModelMeta(type):
     _root: ClassVar[type]
 
@@ -138,6 +140,8 @@ class BaseModelMeta(type):
         ).build()
 
     def __call__(cls, *args: Any, **kwargs: Any) -> Any:
+        if not args:
+            return cls.model_validate(kwargs)
         positional = cls.__match_args__
         details = []
         for index, value in enumerate(args):
@@ -168,8 +172,13 @@ class BaseModelMeta(type):
         return cls.model_validate(kwargs)
 
     def __getattribute__(cls, name: str) -> Any:
-        if not type.__getattribute__(cls, "__dict__").get("__rune_class_ready__", False):
-            return super().__getattribute__(name)
+        if name.startswith("_") or not type.__getattribute__(cls, "__dict__").get(
+            "__rune_class_ready__", False
+        ):
+            return type.__getattribute__(cls, name)
+
+        if name not in type.__getattribute__(cls, "__model_fields__"):
+            return type.__getattribute__(cls, name)
 
         mro = type.__getattribute__(cls, "__mro__")
         value = next(
@@ -195,7 +204,7 @@ class BaseModelMeta(type):
         ):
             raise AttributeError(name)
 
-        return super().__getattribute__(name)
+        return type.__getattribute__(cls, name)
 
     def __setattr__(cls, name: str, value: Any) -> None:
         if not type.__getattribute__(cls, "__dict__").get(
@@ -308,7 +317,8 @@ class BaseModel(_StructMethods, metaclass=BaseModelMeta):
 
     @property
     def model_fields_set(self) -> frozenset[str]:
-        return self.__dict__.get("__rune_fields_set__", frozenset(type(self).model_fields))
+        supplied = self.__dict__.get("__rune_fields_set__")
+        return supplied if supplied is not None else frozenset(type(self).__model_fields__)
 
     @property
     def model_extra(self) -> dict[str, Any] | None:
@@ -372,15 +382,12 @@ class BaseModel(_StructMethods, metaclass=BaseModelMeta):
         if from_attributes is None:
             from_attributes = config.get("from_attributes", False)
 
-        if isinstance(obj, Mapping) and not isinstance(obj, dict):
+        if not isinstance(obj, dict) and isinstance(obj, Mapping):
             obj = dict(obj)
-        result = convert(
-            obj,
-            type=cls,
-            strict=strict,
-            from_attributes=from_attributes,
-            dec_hook=_model_dec_hook,
-        )
+        validators = _class_cache(cls, "__model_validators__")
+        if (validator := validators.get(strict)) is None:
+            validator = validators[strict] = _ModelValidator(cls, strict, _model_dec_hook)
+        result = validator(obj, from_attributes)
         if not isinstance(obj, dict):
             cls.__rune_validate_fields__(result, strict)
         return cast(Self, result)
@@ -390,6 +397,10 @@ class BaseModel(_StructMethods, metaclass=BaseModelMeta):
         cls, obj: dict[str, Any]
     ) -> tuple[dict[str, Any], frozenset[str], dict[str, Any]]:
         fields = cls.__model_fields__
+        if type(obj) is dict and cls.__model_simple_input__:
+            supplied = frozenset(obj)
+            if cls.__model_required__ <= supplied <= fields.keys():
+                return obj.copy(), supplied, {}
         values = dict(obj)
 
         for name, alias in cls.__model_aliases__.items():
@@ -445,7 +456,9 @@ class BaseModel(_StructMethods, metaclass=BaseModelMeta):
     def __rune_validate_fields__(cls, result: Self, strict: bool) -> None:
         _initialize_private_attributes(result)
 
-        for name, info in cls.model_fields.items():
+        for name, info in cls.__model_fields__.items():
+            if not info.metadata:
+                continue
             value = getattr(result, name)
             original_value = value
 
@@ -497,7 +510,7 @@ class BaseModel(_StructMethods, metaclass=BaseModelMeta):
 
         cls = type(self)
         model_fields = cls.__model_fields__
-        fields = tuple(model_fields)
+        fields = cls.__model_layout_fields__
         included = _normalize_field_filter(include, fields)
         excluded = _normalize_field_filter(exclude, fields)
         field_exclude = cls.__model_field_exclude__
@@ -534,7 +547,9 @@ class BaseModel(_StructMethods, metaclass=BaseModelMeta):
                 continue
 
             target_name = aliases.get(name, name) if by_alias else name
-            output[target_name] = to_builtins(value)
+            output[target_name] = (
+                value if value is None or type(value) in _BUILTIN_SCALARS else to_builtins(value)
+            )
 
         extras = self.__dict__.get("__rune_extra__")
 

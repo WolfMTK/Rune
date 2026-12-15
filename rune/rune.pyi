@@ -4,7 +4,6 @@ from typing import Any, Final, Self, TypeVar, overload
 
 _T = TypeVar("_T")
 
-# common/raw.rs
 class Raw:
     def __init__(self, msg: str | bytes | bytearray | memoryview = ..., /) -> None: ...
     def __bytes__(self) -> bytes: ...
@@ -14,11 +13,13 @@ class Raw:
     def __reduce__(self) -> tuple[Any, ...]: ...
     def copy(self) -> Raw: ...
 
-# lib.rs
 _struct_lookup_cache: dict[frozenset[type], dict[str | int, type]]
 
-# common/struct_runtime.rs
 class _StructMixin: ...
+
+class _ModelValidator:
+    def __init__(self, ty: type, strict: bool, hook: Callable[..., Any]) -> None: ...
+    def __call__(self, obj: Any, from_attributes: bool) -> Any: ...
 
 def _struct_finalize(
     cls: type,
@@ -41,7 +42,6 @@ def _model_finalize(
     config: Any,
 ) -> None: ...
 
-# common/convert.rs
 @overload
 def convert(
     obj: Any,
@@ -65,7 +65,6 @@ def convert(
     str_keys: bool = False,
 ) -> Any: ...
 
-# common/sentinel.rs
 class _Missing:
     def __new__(cls) -> Self: ...
     def __repr__(self) -> str: ...

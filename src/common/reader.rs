@@ -7,6 +7,7 @@ use crate::{
     common::structures::{
         cursor::Cursor,
         enums::{Scalar, Value},
+        layout::JsonKey,
     },
     exceptions::ParseError,
 };
@@ -43,7 +44,8 @@ const MAX_POOLED_STRINGS: usize = 8;
 const MAX_POOLED_STRING_CAPACITY: usize = 1 << 20;
 
 thread_local! {
-    static STRING_POOL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    #[allow(clippy::vec_box, clippy::box_collection)]
+    static STRING_POOL: RefCell<Vec<Box<String>>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(crate) enum Text<'a> {
@@ -70,7 +72,8 @@ impl Text<'_> {
 #[allow(clippy::box_collection)]
 pub(crate) struct PooledString(pub(crate) Option<Box<String>>);
 
-pub(crate) fn owned_string(capacity: usize) -> String {
+#[allow(clippy::box_collection)]
+pub(crate) fn owned_string(capacity: usize) -> Box<String> {
     let mut value = STRING_POOL
         .with(|pool| pool.borrow_mut().pop())
         .unwrap_or_default();
@@ -84,7 +87,7 @@ pub(crate) fn owned_string(capacity: usize) -> String {
 impl Drop for PooledString {
     #[inline(always)]
     fn drop(&mut self) {
-        let Some(mut value) = self.0.take().map(|value| *value) else {
+        let Some(mut value) = self.0.take() else {
             return;
         };
         if value.capacity() > MAX_POOLED_STRING_CAPACITY {
@@ -138,10 +141,19 @@ pub(crate) enum Key<'a> {
     Value(u16),
 }
 
+pub(crate) enum RecordKey<'a> {
+    Expected,
+    Required(usize),
+    Other(Key<'a>),
+}
+
 pub(crate) trait Reader<'a>: DerefMut<Target = Cursor<'a>> {
     const BINARY: bool;
 
     fn peek_kind(&mut self) -> Result<u16, ParseError>;
+    fn plain_string(&self) -> Option<(&'a str, bool)> {
+        None
+    }
     fn read_scalar(&mut self) -> Result<Scalar<'a>, ParseError>;
     fn read_string(&mut self) -> Result<Text<'a>, ParseError> {
         let Scalar::Str(text) = self.read_scalar()? else {
@@ -153,8 +165,26 @@ pub(crate) trait Reader<'a>: DerefMut<Target = Cursor<'a>> {
     fn open_array(&mut self) -> Result<Option<usize>, ParseError>;
     fn open_map(&mut self) -> Result<Option<usize>, ParseError>;
     fn has_next_item(&mut self, len: Option<usize>, index: usize) -> Result<bool, ParseError>;
+    fn start_json_key(&mut self, _index: usize) -> Result<bool, ParseError> {
+        unreachable!("JSON only")
+    }
+    fn read_json_key(&mut self) -> Result<Text<'a>, ParseError> {
+        unreachable!("JSON only")
+    }
     fn next_key(&mut self, len: Option<usize>, index: usize)
     -> Result<Option<Key<'a>>, ParseError>;
+
+    #[inline(always)]
+    fn next_record_key(
+        &mut self,
+        len: Option<usize>,
+        index: usize,
+        _expected_json_key: Option<&JsonKey>,
+        _next_required: Option<(usize, &JsonKey)>,
+    ) -> Result<Option<RecordKey<'a>>, ParseError> {
+        self.next_key(len, index)
+            .map(|key| key.map(RecordKey::Other))
+    }
 
     fn read_number_text(&mut self) -> Result<Option<&'a str>, ParseError> {
         Ok(None)

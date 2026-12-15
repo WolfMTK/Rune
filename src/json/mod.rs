@@ -1,9 +1,12 @@
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod decimal;
 use crate::common::macros::format_bindings;
 
 mod formatting;
-mod helpers;
+pub(crate) mod helpers;
 mod reader;
 mod structures;
+pub(crate) mod utf8;
 mod writer;
 
 pub(crate) use formatting::format;
@@ -18,29 +21,20 @@ format_bindings!(
     decoder_hooks: [float_hook],
 );
 
-use pyo3::{PyErr, ffi, types::PyString};
+use pyo3::{exceptions::PyUnicodeDecodeError, types::PyString};
 
-#[allow(clippy::undocumented_unsafe_blocks)]
 fn json_string<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyString>> {
     if data.is_ascii() {
-        let string = unsafe {
-            let ptr = ffi::PyUnicode_New(data.len() as ffi::Py_ssize_t, 127);
-            if ptr.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            std::ptr::copy_nonoverlapping(
-                data.as_ptr(),
-                ffi::PyUnicode_DATA(ptr).cast(),
-                data.len(),
-            );
-            Bound::from_owned_ptr(py, ptr)
-        };
-        Ok(unsafe { string.cast_into_unchecked::<PyString>() })
-    } else {
-        let text = std::str::from_utf8(data)
-            .map_err(|_| pyo3::exceptions::PyValueError::new_err("invalid UTF-8"))?;
-        Ok(PyString::new(py, text))
+        let text = unsafe { std::str::from_utf8_unchecked(data) };
+        return crate::common::structures::values::string_from_parts(py, text, true);
     }
+    PyString::from_bytes(py, data).map_err(|error| {
+        if error.is_instance_of::<PyUnicodeDecodeError>(py) {
+            PyValueError::new_err("invalid UTF-8")
+        } else {
+            error
+        }
+    })
 }
 
 #[pymethods]

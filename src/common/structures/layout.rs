@@ -1,4 +1,4 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use pyo3::{
     Bound, Py, PyAny, PyResult, Python,
@@ -150,7 +150,7 @@ pub(crate) struct Field {
     pub(crate) default_is_none: bool,
     pub(crate) default_is_empty_container: bool,
     pub(crate) default_is_factory: bool,
-    pub(crate) json_key: Option<Box<[u8]>>,
+    pub(crate) json_key: Option<JsonKey>,
 }
 
 impl Field {
@@ -165,7 +165,7 @@ impl Field {
             let mut multiple = false;
             if let Some(args) = type_args(&ty)? {
                 for arg in args.iter_borrowed() {
-                    if arg.is_none() {
+                    if arg.is_none() || is_type::<pyo3::types::PyNone>(&arg) {
                         optional = true;
                     } else if target.is_some() {
                         multiple = true;
@@ -246,6 +246,9 @@ impl Field {
     }
 
     pub(crate) fn set_name(&mut self, name: &str) {
+        if self.name.as_ref() == name {
+            return;
+        }
         self.name = name.into();
         self.json_key = encode_key(name);
     }
@@ -325,57 +328,9 @@ impl RecordSettings {
     }
 }
 
-pub(crate) type ListPlans = Vec<(usize, Arc<RecordLayout>)>;
-
 pub(crate) struct Slot {
     pub(crate) offset: isize,
-    pub(crate) name: Box<str>,
-    pub(crate) accepts_unset: bool,
-    pub(crate) hint: FieldHint,
-    pub(crate) hint_type: Option<usize>,
-    pub(crate) plain_str: bool,
-    pub(crate) optional: bool,
-    pub(crate) default: Option<Py<PyAny>>,
-    pub(crate) default_type: Option<usize>,
-    pub(crate) default_is_none: bool,
-    pub(crate) default_is_empty_container: bool,
-    pub(crate) default_is_factory: bool,
-    pub(crate) json_key: Option<Box<[u8]>>,
     pub(crate) binary_key: Box<[u8]>,
-    pub(crate) list_annotation: Option<Py<PyAny>>,
-    pub(crate) list_plan: OnceLock<Option<ListPlans>>,
-}
-
-impl Slot {
-    fn new(py: Python<'_>, field: &Field, offset: isize) -> PyResult<Self> {
-        let list_annotation = if field.hint == FieldHint::List {
-            type_args(field.ty.bind(py))?.and_then(|args| {
-                args.iter_borrowed()
-                    .next()
-                    .map(|arg| arg.to_owned().unbind())
-            })
-        } else {
-            None
-        };
-        Ok(Self {
-            offset,
-            name: field.name.clone(),
-            accepts_unset: field.accepts_unset,
-            hint: field.hint,
-            hint_type: field.hint_type,
-            plain_str: field.plain_str,
-            optional: field.optional,
-            default: field.default.as_ref().map(|default| default.clone_ref(py)),
-            default_type: field.default_type,
-            default_is_none: field.default_is_none,
-            default_is_empty_container: field.default_is_empty_container,
-            default_is_factory: field.default_is_factory,
-            json_key: field.json_key.clone(),
-            binary_key: MsgpackWriter::encoded_string(&field.name),
-            list_annotation,
-            list_plan: OnceLock::new(),
-        })
-    }
 }
 
 pub(crate) struct RecordLayout {
@@ -401,7 +356,13 @@ pub(crate) fn is_empty_container_type(factory: &Bound<'_, PyAny>) -> bool {
         || is_type::<PyByteArray>(factory)
 }
 
-fn encode_key(text: &str) -> Option<Box<[u8]>> {
+#[derive(Clone)]
+pub(crate) struct JsonKey {
+    pub(crate) padded: Box<[u8]>,
+    pub(crate) len: usize,
+}
+
+pub(crate) fn encode_key(text: &str) -> Option<JsonKey> {
     if !is_plain_key(text) {
         return None;
     }
@@ -410,7 +371,12 @@ fn encode_key(text: &str) -> Option<Box<[u8]>> {
     key.extend_from_slice(text.as_bytes());
     key.push(b'"');
     key.push(b':');
-    Some(key.into_boxed_slice())
+    let len = key.len();
+    key.resize(len.max(16), 0);
+    Some(JsonKey {
+        padded: key.into_boxed_slice(),
+        len,
+    })
 }
 
 fn json_prefix(py: Python<'_>, settings: &RecordSettings) -> PyResult<Option<Box<[u8]>>> {
@@ -455,7 +421,10 @@ impl RecordLayout {
         }
     }
 
-    pub(crate) fn load(ty: &Bound<'_, PyAny>, class: &Bound<'_, PyAny>) -> PyResult<Self> {
+    pub(crate) fn load_fields(
+        ty: &Bound<'_, PyAny>,
+        class: &Bound<'_, PyAny>,
+    ) -> PyResult<(Vec<Field>, RecordSettings)> {
         let mut fields: Vec<Field> = if class.is(ty) {
             let pairs = if crate::common::classes::is_model_class(class)? {
                 model_field_pairs(ty, class)?
@@ -473,13 +442,6 @@ impl RecordLayout {
             cached_fields(ty, resolve_generic_fields(ty.py())?, "Struct")?
         };
         let settings = RecordSettings::of_class(class)?;
-        let json_prefix = json_prefix(ty.py(), &settings)?;
-        let binary_tag = match &settings.tag {
-            Some(tag) if tag.bind(ty.py()).is_exact_instance_of::<PyString>() => Some(
-                MsgpackWriter::encoded_string(tag.bind(ty.py()).cast::<PyString>()?.to_str()?),
-            ),
-            _ => None,
-        };
         if let Some(info) = &settings.layout {
             let layout = info.get();
             for (field, name) in fields.iter_mut().zip(&layout.encode_names) {
@@ -489,6 +451,18 @@ impl RecordLayout {
                 field.set_default(ty.py(), default.as_ref());
             }
         }
+        Ok((fields, settings))
+    }
+
+    pub(crate) fn load(ty: &Bound<'_, PyAny>, class: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let (fields, settings) = Self::load_fields(ty, class)?;
+        let json_prefix = json_prefix(ty.py(), &settings)?;
+        let binary_tag = match &settings.tag {
+            Some(tag) if tag.bind(ty.py()).is_exact_instance_of::<PyString>() => Some(
+                MsgpackWriter::encoded_string(tag.bind(ty.py()).cast::<PyString>()?.to_str()?),
+            ),
+            _ => None,
+        };
         let slots = if let Some(info) = &settings.layout {
             let layout = info.get();
             if layout.owner == ty.as_ptr() as usize {
@@ -497,8 +471,11 @@ impl RecordLayout {
                         .offsets
                         .iter()
                         .zip(&fields)
-                        .map(|(offset, field)| Slot::new(ty.py(), field, *offset))
-                        .collect::<PyResult<Box<[_]>>>()?,
+                        .map(|(offset, field)| Slot {
+                            offset: *offset,
+                            binary_key: MsgpackWriter::encoded_string(&field.name),
+                        })
+                        .collect(),
                 )
             } else {
                 None

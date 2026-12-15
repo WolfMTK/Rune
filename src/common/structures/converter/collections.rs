@@ -11,11 +11,30 @@ use crate::common::{
     reader::{Key, Reader, kind},
     structures::{
         converter::decode::Converter,
-        enums::{ArrayOutput, PathSegment},
+        enums::{ArrayOutput, PathSegment, Shape},
         plan::{ArrayPlan, TuplePlan},
     },
     types::{Decoded, Length, NodeId, Outcome},
 };
+
+#[inline]
+pub(super) fn json_dict(py: Python<'_>, capacity: usize) -> PyResult<Bound<'_, PyDict>> {
+    #[cfg(all(target_os = "linux", not(any(GraalPy, PyPy, Py_3_14))))]
+    if capacity > 5 {
+        unsafe extern "C" {
+            fn _PyDict_NewPresized(size: ffi::Py_ssize_t) -> *mut ffi::PyObject;
+        }
+        unsafe {
+            return Ok(Bound::from_owned_ptr_or_err(
+                py,
+                _PyDict_NewPresized(capacity.min(64) as isize),
+            )?
+            .cast_into_unchecked::<PyDict>());
+        }
+    }
+    let _ = capacity;
+    Ok(PyDict::new(py))
+}
 
 pub(super) struct ListBuilder<'py> {
     list: Bound<'py, PyList>,
@@ -33,6 +52,7 @@ impl<'py> ListBuilder<'py> {
         Ok(Self { list })
     }
 
+    #[inline(always)]
     pub(super) fn push(&self, item: Bound<'py, PyAny>) -> PyResult<()> {
         let pointer = self.list.as_ptr();
         unsafe {
@@ -59,8 +79,8 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         calls_user_code: bool,
     ) -> Decoded<'py> {
         let py = self.py;
-        if W::BINARY && matches!(array.output, ArrayOutput::List) {
-            return self.decode_binary_list(array, calls_user_code);
+        if matches!(array.output, ArrayOutput::List) {
+            return self.decode_list(array, calls_user_code);
         }
         self.expect_kind(kind::ARRAY, "array", kind::container_name)?;
         let length = if array.is_variadic {
@@ -97,13 +117,13 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         }
         let items = self.items.drain(start..);
         Ok(match array.output {
-            ArrayOutput::List => PyList::new(py, items)?.into_any(),
+            ArrayOutput::List => unreachable!(),
             ArrayOutput::Tuple => PyTuple::new(py, items)?.into_any(),
             ArrayOutput::Converted => array.container.bind(py).call1((PyList::new(py, items)?,))?,
         })
     }
 
-    fn decode_binary_list(&mut self, array: &ArrayPlan, calls_user_code: bool) -> Decoded<'py> {
+    fn decode_list(&mut self, array: &ArrayPlan, calls_user_code: bool) -> Decoded<'py> {
         self.expect_kind(kind::ARRAY, "array", kind::container_name)?;
         let length = if array.is_variadic {
             Length::at_least(0)
@@ -147,6 +167,9 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         self.expect_kind(kind::MAP, "object", kind::container_name)?;
         let len = self.wire.enter_map()?;
         match keys {
+            None if !W::BINARY && matches!(self.plan.node(values).shape, Shape::Any) => {
+                self.decode_entries(len, None, None)
+            }
             None => self.decode_entries(len, Some(key), Some(values)),
             Some(keys) if W::BINARY => self.decode_binary_entries(len, keys, values),
             Some(keys) => self.decode_text_entries(len, keys, values),
@@ -196,6 +219,22 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         values: Option<NodeId>,
     ) -> Decoded<'py> {
         let py = self.py;
+        if !W::BINARY && values.is_none() {
+            let mut index = 0;
+            let layout = self.keys.object_layout(&self.wire);
+            let dict = json_dict(py, self.keys.layout_len(layout))?;
+            while let Some(key) = self.keys.ordered_key(py, &mut self.wire, layout, index)? {
+                let value = self
+                    .decode_any()
+                    .map_err(|fail| fail.at(PathSegment::Ellipsis))?;
+                if unsafe { ffi::PyDict_SetItem(dict.as_ptr(), key.as_ptr(), value.as_ptr()) } < 0 {
+                    return Err(pyo3::PyErr::fetch(py).into());
+                }
+                index += 1;
+            }
+            self.wire.leave();
+            return Ok(dict.into_any());
+        }
         let dict = PyDict::new(py);
         let outer = std::mem::replace(&mut self.in_key, false);
         let filled = self.each_key(len, |this, entry| {
@@ -208,7 +247,11 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
                 None => this.decode_any(),
             }
             .map_err(|fail| fail.at(PathSegment::Ellipsis))?;
-            this.insert_entry(&dict, key, value)
+            if W::BINARY {
+                this.insert_entry(&dict, key, value)
+            } else {
+                Ok(dict.set_item(key, value)?)
+            }
         });
         self.in_key = outer;
         filled?;

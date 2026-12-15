@@ -45,13 +45,11 @@ impl<'a, 'py> Arguments<'a, 'py> {
         let keyword_count = if kwtuple.is_null() {
             0
         } else {
-            // SAFETY: the interpreter passes kwtuple as a tuple.
             unsafe { ffi::PyTuple_GET_SIZE(kwtuple) as usize }
         };
         let values: &'a [*mut ffi::PyObject] = if args.is_null() {
             &[]
         } else {
-            // SAFETY: args is a valid pointer array.
             unsafe { std::slice::from_raw_parts(args, positional_count + keyword_count) }
         };
         let (positional, keyword_values) = values.split_at(positional_count);
@@ -64,7 +62,6 @@ impl<'a, 'py> Arguments<'a, 'py> {
     }
 
     fn borrow(&self, pointer: *mut ffi::PyObject) -> Borrowed<'a, 'py, PyAny> {
-        // SAFETY: the pointer is valid during the call.
         unsafe { Borrowed::from_ptr(self.py, pointer) }
     }
 
@@ -84,7 +81,6 @@ impl<'a, 'py> Arguments<'a, 'py> {
     ) -> PyResult<[Option<Borrowed<'a, 'py, PyAny>>; N]> {
         let mut found = [None; N];
         for (index, &value) in self.keyword_values.iter().enumerate() {
-            // SAFETY: index is in bounds.
             let keyword = self.borrow(unsafe {
                 ffi::PyTuple_GET_ITEM(self.keyword_names, index as ffi::Py_ssize_t)
             });
@@ -158,7 +154,6 @@ unsafe fn call<F: Function>(
     nargs: ffi::Py_ssize_t,
     kwtuple: *mut ffi::PyObject,
 ) -> PyResult<*mut ffi::PyObject> {
-    // SAFETY: the argument layout is guaranteed by the interpreter.
     let arguments = unsafe { Arguments::new(py, args, nargs, kwtuple) };
     F::call(py, &arguments).map(Bound::into_ptr)
 }
@@ -176,9 +171,7 @@ unsafe fn call_method<M: Method>(
     nargs: ffi::Py_ssize_t,
     kwtuple: *mut ffi::PyObject,
 ) -> PyResult<*mut ffi::PyObject> {
-    // SAFETY: receiver and arguments are provided by the interpreter.
     let arguments = unsafe { Arguments::new(py, args, nargs, kwtuple) };
-    // SAFETY: receiver is provided by the interpreter.
     let receiver = unsafe { Borrowed::from_ptr(py, receiver) };
     M::call(py, receiver, &arguments).map(Bound::into_ptr)
 }
@@ -204,7 +197,6 @@ pub(crate) fn add_method<M: Method>(ty: &Bound<'_, PyType>) -> PyResult<()> {
         M::DOC,
         fastcall_cfunction_with_keywords::<MethodDefinition<M>>,
     );
-    // SAFETY: definition is static and outlives the descriptor.
     let descriptor = unsafe {
         Bound::from_owned_ptr_or_err(
             ty.py(),
@@ -222,7 +214,6 @@ pub(crate) fn add_function<F: Function>(module: &Bound<'_, PyModule>) -> PyResul
         fastcall_cfunction_with_keywords::<Definition<F>>,
     );
     let module_name = module.name()?;
-    // SAFETY: definition is static and outlives the function.
     let function = unsafe {
         Bound::from_owned_ptr_or_err(
             py,

@@ -25,7 +25,11 @@ pub(crate) enum DurationError {
 
 #[inline(always)]
 pub(crate) fn parse_date(text: &str) -> Option<Date> {
-    let bytes = text.as_bytes();
+    parse_date_bytes(text.as_bytes())
+}
+
+#[inline(always)]
+fn parse_date_bytes(bytes: &[u8]) -> Option<Date> {
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
     }
@@ -44,17 +48,38 @@ pub(crate) struct DateTime {
 }
 
 pub(crate) fn parse_datetime(text: &str) -> Option<DateTime> {
-    if !matches!(text.as_bytes().get(10), Some(b'T' | b't' | b' ')) {
+    let bytes = text.as_bytes();
+    if !matches!(bytes.get(10), Some(b'T' | b't' | b' ')) {
         return None;
     }
-    let date = parse_date(text.get(..10)?)?;
-    let (time, next_day) = parse_clock(text.get(11..)?)?;
+    let date = parse_date_bytes(&bytes[..10])?;
+    if bytes.get(13) == Some(&b':')
+        && bytes.get(16) == Some(&b':')
+        && matches!(bytes.get(19..), Some(b"Z" | b"+00:00"))
+    {
+        let hour = digits_value(&bytes[11..13])? as u8;
+        let minute = digits_value(&bytes[14..16])? as u8;
+        let second = digits_value(&bytes[17..19])? as u8;
+        if hour < 24 && minute < 60 && second < 60 {
+            return Some(DateTime {
+                date,
+                time: Time {
+                    hour,
+                    minute,
+                    second,
+                    microsecond: 0,
+                    offset_minutes: Some(0),
+                },
+            });
+        }
+    }
+    let (time, next_day) = parse_clock(&bytes[11..])?;
     let date = if next_day { next_date(date)? } else { date };
     Some(DateTime { date, time })
 }
 
 pub(crate) fn parse_time(text: &str) -> Option<Time> {
-    parse_clock(text).map(|(time, _)| time)
+    parse_clock(text.as_bytes()).map(|(time, _)| time)
 }
 
 fn next_date(date: Date) -> Option<Date> {
@@ -82,8 +107,7 @@ fn next_date(date: Date) -> Option<Date> {
     }
 }
 
-fn parse_clock(text: &str) -> Option<(Time, bool)> {
-    let bytes = text.as_bytes();
+fn parse_clock(bytes: &[u8]) -> Option<(Time, bool)> {
     if bytes.len() < 8 || bytes[2] != b':' || bytes[5] != b':' {
         return None;
     }
@@ -95,7 +119,11 @@ fn parse_clock(text: &str) -> Option<(Time, bool)> {
     }
     let (fraction, suffix) = split_fraction(&bytes[8..])?;
     let offset_minutes = parse_suffix(suffix)?;
-    let mut microsecond = fraction_micros(fraction);
+    let mut microsecond = if fraction.is_empty() {
+        0
+    } else {
+        fraction_micros(fraction)
+    };
     let (hour, minute, second, next_day) = if microsecond == 1_000_000 {
         microsecond = 0;
         round_up_second(hour as u8, minute as u8, second as u8)
@@ -262,9 +290,9 @@ fn push_two(buf: &mut TextBuf<'_>, value: u8) {
     buf.extend_from_slice(&TWO_DIGITS[start..start + 2]);
 }
 
-fn push_four(buf: &mut TextBuf<'_>, value: u32) {
-    push_two(buf, (value / 100) as u8);
-    push_two(buf, (value % 100) as u8);
+fn two_digits(value: u8) -> [u8; 2] {
+    let start = usize::from(value) * 2;
+    [TWO_DIGITS[start], TWO_DIGITS[start + 1]]
 }
 
 fn push_six(buf: &mut TextBuf<'_>, value: u32) {
@@ -304,14 +332,18 @@ fn push_fraction(buf: &mut TextBuf<'_>, microseconds: u32) {
     buf.extend_from_slice(&digits[..end]);
 }
 
+#[inline(always)]
 pub(crate) fn write_date_text(buf: &mut TextBuf<'_>, year: i32, month: u8, day: u8) {
-    push_four(buf, year as u32);
-    buf.push(b'-');
-    push_two(buf, month);
-    buf.push(b'-');
-    push_two(buf, day);
+    let [century_hi, century_lo] = two_digits((year / 100) as u8);
+    let [year_hi, year_lo] = two_digits((year % 100) as u8);
+    let [month_hi, month_lo] = two_digits(month);
+    let [day_hi, day_lo] = two_digits(day);
+    buf.extend_from_slice(&[
+        century_hi, century_lo, year_hi, year_lo, b'-', month_hi, month_lo, b'-', day_hi, day_lo,
+    ]);
 }
 
+#[inline(always)]
 pub(crate) fn write_time_text(
     buf: &mut TextBuf<'_>,
     hour: u8,
@@ -320,11 +352,12 @@ pub(crate) fn write_time_text(
     microsecond: u32,
     offset_minutes: Option<i32>,
 ) {
-    push_two(buf, hour);
-    buf.push(b':');
-    push_two(buf, minute);
-    buf.push(b':');
-    push_two(buf, second);
+    let [hour_hi, hour_lo] = two_digits(hour);
+    let [minute_hi, minute_lo] = two_digits(minute);
+    let [second_hi, second_lo] = two_digits(second);
+    buf.extend_from_slice(&[
+        hour_hi, hour_lo, b':', minute_hi, minute_lo, b':', second_hi, second_lo,
+    ]);
     if microsecond != 0 {
         buf.push(b'.');
         push_six(buf, microsecond);
@@ -493,7 +526,9 @@ fn fraction_micros(digits: &[u8]) -> u32 {
 fn parse_suffix(suffix: &[u8]) -> Option<Option<i32>> {
     match suffix {
         [] => Some(None),
-        [b'Z' | b'z'] => Some(Some(0)),
+        [b'Z' | b'z']
+        | [b'+' | b'-', b'0', b'0', b':', b'0', b'0']
+        | [b'+' | b'-', b'0', b'0', b'0', b'0'] => Some(Some(0)),
         [sign @ (b'+' | b'-'), offset @ ..] => parse_offset(*sign == b'-', offset).map(Some),
         _ => None,
     }

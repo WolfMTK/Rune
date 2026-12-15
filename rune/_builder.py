@@ -145,6 +145,7 @@ class _ModelClassBuilder:
             "__rune_config__": _ROOT_CONFIG,
             "__rune_positional__": 0,
             "__model_fields__": MappingProxyType({}),
+            "__model_simple_input__": False,
             "__model_aliases__": MappingProxyType({}),
             "__model_field_exclude__": frozenset(),
             "__model_exclude_if__": MappingProxyType({}),
@@ -377,6 +378,10 @@ class _ModelClassBuilder:
         )
         metadata = {
             "__model_fields__": MappingProxyType(model_fields),
+            "__model_simple_input__": not aliases and self.fields == self.encode_fields,
+            "__model_required__": frozenset(
+                name for name, info in model_fields.items() if info.is_required
+            ),
             "__model_aliases__": MappingProxyType(aliases),
             "__model_field_exclude__": frozenset(
                 name for name, info in model_fields.items() if info.exclude

@@ -2,7 +2,10 @@ use std::cell::RefCell;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-use crate::{common::structures::enums::Token, constants::INITIAL_CAPACITY};
+use crate::{
+    common::structures::{enums::Token, layout::JsonKey},
+    constants::INITIAL_CAPACITY,
+};
 
 const MAX_POOLED_BUFFERS: usize = 8;
 const MAX_POOLED_CAPACITY: usize = 1 << 24;
@@ -84,8 +87,13 @@ pub(crate) trait Writer: Default {
         self.write_key(Token::Str(name));
     }
 
-    fn write_key_bytes(&mut self, name: &str, _encoded: Option<&[u8]>) {
+    fn write_key_bytes(&mut self, name: &str, _encoded: Option<&JsonKey>) {
         self.write_key_unescaped(name);
+    }
+
+    fn write_string_field(&mut self, name: &str, key: &JsonKey, value: &str) {
+        self.write_key_bytes(name, Some(key));
+        self.write_str(value);
     }
 
     fn write_binary_key(&mut self, name: &str, _encoded: &[u8]) {

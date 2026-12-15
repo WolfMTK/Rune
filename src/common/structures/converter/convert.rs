@@ -56,9 +56,47 @@ pub(crate) fn convert<'py>(
     let ty = none_type.as_ref().unwrap_or(r#type);
     validate_type(ty)?;
     let plan = Plan::compile(ty, hook.get(py).is_some(), !strict)?;
+    convert_with_plan(obj, &plan, &hook, builtins, str_keys, from_attributes)
+}
+
+#[pyo3::pyclass(frozen, module = "rune.rune")]
+pub(crate) struct _ModelValidator {
+    plan: Plan,
+    hook: Hook,
+}
+
+#[pyo3::pymethods]
+impl _ModelValidator {
+    #[new]
+    fn new(ty: &Bound<'_, PyAny>, strict: bool, hook: Bound<'_, PyAny>) -> PyResult<Self> {
+        validate_type(ty)?;
+        let hook = Hook::from_argument(Some(hook), "dec_hook")?;
+        let plan = Plan::compile(ty, hook.get(ty.py()).is_some(), !strict)?;
+        Ok(Self { plan, hook })
+    }
+
+    fn __call__<'py>(
+        &self,
+        obj: &Bound<'py, PyAny>,
+        from_attributes: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        convert_with_plan(obj, &self.plan, &self.hook, 0, false, from_attributes)
+    }
+}
+
+fn convert_with_plan<'py>(
+    obj: &Bound<'py, PyAny>,
+    plan: &Plan,
+    hook: &Hook,
+    builtins: u16,
+    str_keys: bool,
+    from_attributes: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = obj.py();
+    let strict = !plan.lax;
     let mut converter = ObjectConverter {
         py,
-        plan: &plan,
+        plan,
         hook: hook.bind(py),
         builtins,
         strict,

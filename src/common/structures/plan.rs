@@ -32,7 +32,7 @@ use crate::{
                 Insertion, Primitive, Scalar, Shape, UnionKind,
             },
             errors::Fail,
-            layout::RecordSettings,
+            layout::{ClassLayout, JsonKey, RecordSettings},
         },
         types::{
             ConstraintSetId, Decoded, FieldValues, Length, NodeId, Outcome, RuneMap, TagIndex,
@@ -142,6 +142,7 @@ enum IntScalarIndex<T> {
 
 enum StrScalarIndex<T> {
     Map(RuneMap<Box<str>, T>),
+    ByLength(Vec<Option<(Box<str>, T)>>),
     Table {
         entries: Vec<Option<StrScalarEntry<T>>>,
         mask: usize,
@@ -180,12 +181,13 @@ impl<T> ScalarIndex<T> {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn get_str(&self, text: &str) -> Option<&T> {
         match &self.by_str {
-            StrScalarIndex::Map(map) if map.len() <= 8 => map
-                .iter()
-                .find(|(key, _)| short_str_eq(key, text))
-                .map(|(_, value)| value),
+            StrScalarIndex::ByLength(entries) => {
+                let (key, value) = entries.get(text.len())?.as_ref()?;
+                short_str_eq(key, text).then_some(value)
+            }
             StrScalarIndex::Map(map) => map.get(text),
             StrScalarIndex::Table { entries, mask } => {
                 let hash = string_hash(text);
@@ -230,7 +232,7 @@ impl<T> ScalarIndex<T> {
     pub(crate) fn has_strings(&self) -> bool {
         match &self.by_str {
             StrScalarIndex::Map(map) => !map.is_empty(),
-            StrScalarIndex::Table { .. } => true,
+            StrScalarIndex::Table { .. } | StrScalarIndex::ByLength(_) => true,
         }
     }
 
@@ -274,8 +276,26 @@ impl<T> StrScalarIndex<T> {
         let Self::Map(map) = self else {
             return self;
         };
-        if map.len() <= 8 {
+        if map.is_empty() {
             return Self::Map(map);
+        }
+        let mut lengths = 0u32;
+        if map.len() <= 16
+            && map.keys().all(|key| {
+                if key.len() >= 32 || lengths & (1 << key.len()) != 0 {
+                    return false;
+                }
+                lengths |= 1 << key.len();
+                true
+            })
+        {
+            let mut entries = Vec::new();
+            entries.resize_with((32 - lengths.leading_zeros()) as usize, || None);
+            for (key, value) in map {
+                let len = key.len();
+                entries[len] = Some((key, value));
+            }
+            return Self::ByLength(entries);
         }
         let size = (map.len() * 4 / 3).max(4).next_power_of_two();
         let mask = size - 1;
@@ -486,6 +506,8 @@ pub(crate) enum FieldDecode {
     Other,
     Str,
     OptionalStr,
+    Enum,
+    DateTime,
     Int,
     LiteralStr,
     TaggedUnion,
@@ -494,6 +516,8 @@ pub(crate) enum FieldDecode {
 impl FieldDecode {
     pub(crate) fn of(nodes: &[Node], id: NodeId) -> Self {
         match &nodes[id].shape {
+            Shape::Enum(_) => Self::Enum,
+            Shape::DateTime => Self::DateTime,
             Shape::Primitive(Primitive::Str) => Self::Str,
             Shape::Primitive(Primitive::Int) => Self::Int,
             Shape::Literal(literal) if literal.accepted_kinds() & kind::STR != 0 => {
@@ -517,6 +541,8 @@ impl FieldDecode {
 
 pub(crate) struct FieldPlan {
     pub(crate) name: Box<str>,
+    pub(crate) json_key: Option<JsonKey>,
+    pub(crate) next_required: Option<usize>,
     pub(crate) key: Py<PyString>,
     pub(crate) node: NodeId,
     pub(crate) hint: FieldDecode,
@@ -540,6 +566,7 @@ pub(crate) struct RecordPlan {
     pub(crate) tag: Option<Py<PyAny>>,
     pub(crate) has_str_tag: bool,
     pub(crate) tag_field: String,
+    pub(crate) json_tag_key: Option<JsonKey>,
     pub(crate) array_like: bool,
     pub(crate) forbid_unknown_fields: bool,
     pub(crate) constructor: Constructor,
@@ -553,17 +580,6 @@ impl RecordPlan {
             Some(field) if short_str_eq(&field.name, key) => Some(expected_slot),
             _ => self.slot_by_name.get(key).copied(),
         }
-    }
-
-    #[inline(always)]
-    pub(crate) fn slot_of_ordered(&self, key: &str, next_slot: usize) -> Option<usize> {
-        self.fields
-            .iter()
-            .enumerate()
-            .skip(next_slot)
-            .find(|(_, field)| &*field.name == key)
-            .map(|(slot, _)| slot)
-            .or_else(|| self.slot_by_name.get(key).copied())
     }
 
     pub(crate) fn check_unknown_key(&self, key: &str) -> Outcome<()> {
@@ -590,6 +606,7 @@ impl RecordPlan {
         &self,
         py: Python<'py>,
         instance: Bound<'py, PyAny>,
+        present: u64,
     ) -> Decoded<'py> {
         let Constructor::Direct {
             layout,
@@ -602,36 +619,34 @@ impl RecordPlan {
         };
 
         let layout = layout.get();
-        let mut should_untrack = !matches!(self.gc_mode, GcMode::AlwaysTracked);
-
-        for (index, field) in self.fields.iter().enumerate() {
-            if let Some(value) = runtime::borrow_slot(&instance, layout.offsets[index]) {
-                if matches!(self.gc_mode, GcMode::Scan)
-                    && should_untrack
-                    && runtime::may_be_tracked(value.as_ptr())
-                {
-                    should_untrack = false;
+        let field_count = self.fields.len();
+        if field_count <= u64::BITS as usize {
+            let fields = 1u64
+                .checked_shl(field_count as u32)
+                .unwrap_or(0)
+                .wrapping_sub(1);
+            let mut missing = fields & !present;
+            while missing != 0 {
+                let index = missing.trailing_zeros() as usize;
+                self.fill_missing_slot(py, &instance, layout, index)?;
+                missing &= missing - 1;
+            }
+        } else {
+            for (index, &offset) in layout.offsets.iter().enumerate() {
+                if runtime::borrow_slot(&instance, offset).is_none() {
+                    self.fill_missing_slot(py, &instance, layout, index)?;
                 }
-                continue;
             }
-
-            if field.is_required {
-                return Err(Fail::missing_field(&field.name));
-            }
-
-            let value = layout.produce_default(py, index)?.ok_or_else(|| {
-                PyTypeError::new_err(format!("Missing required field `{}`", field.name))
-            })?;
-
-            if matches!(self.gc_mode, GcMode::Scan)
-                && should_untrack
-                && runtime::may_be_tracked(value.as_ptr())
-            {
-                should_untrack = false;
-            }
-
-            runtime::write_slot(&instance, layout.offsets[index], value);
         }
+
+        let should_untrack = match self.gc_mode {
+            GcMode::AlwaysTracked => false,
+            GcMode::AlwaysUntracked => true,
+            GcMode::Scan => !layout.offsets.iter().any(|&offset| {
+                runtime::borrow_slot(&instance, offset)
+                    .is_some_and(|value| runtime::may_be_tracked(value.as_ptr()))
+            }),
+        };
 
         if let Some(alias) = alias {
             let _ = instance.setattr(intern!(py, "__orig_class__"), alias);
@@ -649,6 +664,25 @@ impl RecordPlan {
         }
 
         Ok(instance)
+    }
+
+    #[inline(always)]
+    fn fill_missing_slot(
+        &self,
+        py: Python<'_>,
+        instance: &Bound<'_, PyAny>,
+        layout: &ClassLayout,
+        index: usize,
+    ) -> Outcome<()> {
+        let field = &self.fields[index];
+        if field.is_required {
+            return Err(Fail::missing_field(&field.name));
+        }
+        let value = layout.produce_default(py, index)?.ok_or_else(|| {
+            PyTypeError::new_err(format!("Missing required field `{}`", field.name))
+        })?;
+        runtime::write_slot(instance, layout.offsets[index], value);
+        Ok(())
     }
 
     #[inline(always)]

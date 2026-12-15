@@ -13,8 +13,8 @@ use pyo3::{
     },
     sync::PyOnceLock,
     types::{
-        PyByteArray, PyByteArrayMethods, PyBytes, PyDict, PyFrozenSet, PyFrozenSetMethods, PyInt,
-        PyList, PySet, PySetMethods, PySlice, PyString, PyTuple, PyTupleMethods, PyType,
+        PyBool, PyByteArray, PyByteArrayMethods, PyBytes, PyDict, PyFrozenSet, PyFrozenSetMethods,
+        PyInt, PyList, PySet, PySetMethods, PySlice, PyString, PyTuple, PyTupleMethods, PyType,
     },
 };
 use smallvec::SmallVec;
@@ -27,7 +27,7 @@ use crate::{
         naming::type_name_of,
         py_typing::{
             any, decimal_type, is_decimal, is_enum_class, is_frozendict_type, is_plain_class,
-            is_temporal_type, object_type, type_args, unset, uuid,
+            is_temporal_type, object_type, unset, uuid,
         },
         raw::{Raw, buffer_bytes},
         recursion_limit,
@@ -85,7 +85,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
 
     #[inline(always)]
     fn kind_of(&mut self, obj: &Bound<'py, PyAny>) -> PyResult<Kind> {
-        let key = obj.get_type().as_ptr() as usize;
+        let key = obj.get_type_ptr() as usize;
         let slot = (key >> 4) & (KIND_CACHE_SIZE - 1);
         if self.type_cache[slot].0 == key {
             return Ok(self.type_cache[slot].1.clone());
@@ -533,8 +533,22 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
         items: impl ExactSizeIterator<Item = Bound<'py, PyAny>>,
     ) -> PyResult<()> {
         self.encode_container(Token::ArrayStart(items.len()), |encoder| {
+            let mut record_layout: Option<(usize, Arc<RecordLayout>)> = None;
             for item in items {
-                encoder.encode(&item)?;
+                let key = item.get_type_ptr() as usize;
+                if let Some((_, layout)) =
+                    record_layout.as_ref().filter(|(cached, _)| *cached == key)
+                {
+                    encoder.encode_struct(&item, layout)?;
+                    continue;
+                }
+                match encoder.kind_of(&item)? {
+                    Kind::Struct(layout) => {
+                        encoder.encode_struct(&item, &layout)?;
+                        record_layout = Some((key, layout));
+                    }
+                    kind => encoder.encode_as::<false>(&item, kind)?,
+                }
             }
             Ok(())
         })
@@ -603,7 +617,15 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
                     let kind = encoder.kind_of(&key)?;
                     encoder.encode_as::<true>(&key, kind)?;
                 }
-                encoder.encode(&value)?;
+                if let Ok(text) = value.cast_exact::<PyString>() {
+                    encoder.writer.write_str(py_string_value(text)?);
+                } else if value.is_none() {
+                    encoder.writer.write_null();
+                } else if value.is_exact_instance_of::<PyBool>() {
+                    encoder.writer.write_bool(value.is(PyBool::new(py, true)));
+                } else {
+                    encoder.encode(&value)?;
+                }
             }
             Ok(())
         })
@@ -759,24 +781,34 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
             }
         }
         let mut actual_len = usize::from(encode_tag && settings.tag.is_some());
-        for slot in slots {
+        for (field, slot) in layout.fields.iter().zip(slots) {
             let Some(value) = borrow_slot(obj, slot.offset) else {
                 continue;
             };
             let value = &*value;
-            if (slot.accepts_unset || (settings.omit_defaults && slot.default.is_some()))
-                && self.is_omitted_slot_field(settings, slot, value)?
+            if (field.accepts_unset || (settings.omit_defaults && field.default.is_some()))
+                && self.is_omitted_slot_field(settings, field, value)?
             {
                 continue;
             }
             actual_len += 1;
+            if W::STREAMING
+                && field.hint == FieldHint::Str
+                && !field.plain_str
+                && field.hint_type == Some(value.get_type_ptr() as usize)
+                && let Some(key) = &field.json_key
+            {
+                let text = py_string_value(value.cast::<PyString>()?)?;
+                self.writer.write_string_field(&field.name, key, text);
+                continue;
+            }
             if W::BINARY {
-                self.writer.write_binary_key(&slot.name, &slot.binary_key);
+                self.writer.write_binary_key(&field.name, &slot.binary_key);
             } else {
                 self.writer
-                    .write_key_bytes(&slot.name, slot.json_key.as_deref());
+                    .write_key_bytes(&field.name, field.json_key.as_ref());
             }
-            if !self.encode_slot_hint(slot, value)? {
+            if !self.encode_slot_hint(field, value)? {
                 self.encode_fallback_slot(value)?;
             }
         }
@@ -788,55 +820,9 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
         self.encode(value)
     }
 
-    #[inline(never)]
-    fn encode_list_slot(&mut self, slot: &Slot, value: &Bound<'py, PyAny>) -> PyResult<()> {
-        if slot.list_plan.get().is_none() {
-            let plans = self.build_list_plans(value.py(), slot)?;
-            let _ = slot.list_plan.set(Some(plans));
-        }
-        let plans = match slot.list_plan.get().and_then(|plans| plans.as_ref()) {
-            Some(plans) => plans.as_slice(),
-            None => &[],
-        };
-        let list = value.cast::<PyList>()?;
-        self.encode_container(Token::ArrayStart(list.len()), |encoder| {
-            for item in list.iter() {
-                let key = item.get_type().as_ptr() as usize;
-                if let Some((_, layout)) = plans.iter().find(|(ty, _)| *ty == key) {
-                    encoder.encode_struct(&item, layout)?;
-                } else {
-                    encoder.encode(&item)?;
-                }
-            }
-            Ok(())
-        })
-    }
-
-    fn build_list_plans(
-        &mut self,
-        py: Python<'py>,
-        slot: &Slot,
-    ) -> PyResult<Vec<(usize, Arc<RecordLayout>)>> {
-        let Some(annotation) = &slot.list_annotation else {
-            return Ok(Vec::new());
-        };
-        let mut plans = Vec::new();
-        if let Some(args) = type_args(annotation.bind(py))? {
-            for ty in args.iter_borrowed() {
-                if !is_struct_class(&ty)? && !is_model_class(&ty)? {
-                    continue;
-                }
-                let ty = ty.to_owned();
-                let layout = self.cached_layout(ty.cast::<PyType>()?, false)?;
-                plans.push((ty.as_ptr() as usize, layout));
-            }
-        }
-        Ok(plans)
-    }
-
     #[inline(always)]
-    fn encode_slot_hint(&mut self, slot: &Slot, value: &Bound<'py, PyAny>) -> PyResult<bool> {
-        if slot.hint_type != Some(value.get_type().as_ptr() as usize) {
+    fn encode_slot_hint(&mut self, slot: &Field, value: &Bound<'py, PyAny>) -> PyResult<bool> {
+        if slot.hint_type != Some(value.get_type_ptr() as usize) {
             if slot.optional && value.is_none() {
                 self.writer.write_null();
                 return Ok(true);
@@ -880,7 +866,9 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
                 return Ok(true);
             }
             FieldHint::List => {
-                return self.encode_list_slot(slot, value).map(|()| true);
+                return self
+                    .encode_items(value.cast::<PyList>()?.iter())
+                    .map(|()| true);
             }
             FieldHint::Any => return Ok(false),
         }
@@ -890,7 +878,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
     fn is_omitted_slot_field(
         &self,
         settings: &RecordSettings,
-        slot: &Slot,
+        slot: &Field,
         value: &Bound<'py, PyAny>,
     ) -> PyResult<bool> {
         if slot.accepts_unset && value.is(unset(value.py())?) {
@@ -917,7 +905,7 @@ impl<'py, W: Writer> Encoder<'_, 'py, W> {
             let default = default.call0()?;
             return Ok(value.get_type().is(default.get_type()) && value.eq(&default)?);
         }
-        if slot.default_type != Some(value.get_type().as_ptr() as usize) {
+        if slot.default_type != Some(value.get_type_ptr() as usize) {
             return Ok(false);
         }
         if value.is(default) {

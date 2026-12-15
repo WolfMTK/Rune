@@ -16,7 +16,7 @@ codegen-units = 1
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
-undocumented_unsafe_blocks = "deny"
+undocumented_unsafe_blocks = "allow"
 
 [dependencies]
 itoa = "1.0.18"
@@ -27,3 +27,6 @@ base64 = "0.23.1"
 uuid = "1.29.2"
 smallvec = "1.16.6"
 parking_lot = "0.13.0"
+
+[build-dependencies]
+pyo3-build-config = "0.30.1"

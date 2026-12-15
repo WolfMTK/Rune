@@ -8,7 +8,7 @@ use smallvec::smallvec;
 use crate::common::{
     failure::LengthRule,
     naming::type_name_of,
-    reader::{Key, Reader, kind},
+    reader::{Key, Reader, RecordKey, kind},
     structures::{
         converter::{convert::ObjectConverter, decode::Converter},
         cursor::Checkpoint,
@@ -76,6 +76,7 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
         plan.instantiate(self.py, values)
     }
 
+    #[inline(always)]
     fn decode_tagged_map(&mut self, group: &TagGroup<'_, 'py>) -> Decoded<'py> {
         let start = self.wire.checkpoint();
         if group.tag_index.is_some() {
@@ -85,6 +86,11 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
                 Ok(None) | Err(_) => self.wire.restore(start),
             }
         }
+        self.decode_indexed_tagged(group)
+    }
+
+    #[inline(never)]
+    fn decode_indexed_tagged(&mut self, group: &TagGroup<'_, 'py>) -> Decoded<'py> {
         let entries = self.index_map()?;
         let tag_field = &self.plan.record_plan(group.members[0]).tag_field;
         let Some((_, tag_position)) = entries.items.iter().find(|(key, _)| key == tag_field) else {
@@ -108,32 +114,48 @@ impl<'py, 'a, W: Reader<'a>> Converter<'_, 'py, W> {
         start: Checkpoint,
     ) -> Outcome<Option<Decoded<'py>>> {
         let len = self.wire.enter_map()?;
-        let tag_field = &self.plan.record_plan(group.members[0]).tag_field;
+        let first = self.plan.record_plan(group.members[0]);
+        let tag_field = &first.tag_field;
         let mut index = 0;
-        while let Some(key) = self.wire.next_key(len, index)? {
-            match key {
-                Key::Text(key) if short_str_eq(&key, tag_field.as_str()) => {
-                    let id = self.resolve_tag(group, || PathSegment::Key(tag_field.clone()))?;
-                    if self.fields_call_user_code(id) {
-                        return Ok(None);
-                    }
-                    let (len, first_index) = if index == 0 {
-                        (len, 1)
-                    } else {
-                        self.wire.restore(start);
-                        (self.wire.enter_map()?, 0)
-                    };
-                    let plan = self.plan.record_plan(id);
-                    if matches!(plan.constructor, Constructor::Direct { .. }) {
-                        let instance = self.fill_direct(len, plan, first_index)?;
-                        return Ok(Some(plan.finish_direct(self.py, instance)));
-                    }
-                    let values = self.fill_values(len, plan, first_index)?;
-                    return Ok(Some(plan.instantiate(self.py, values)));
-                }
-                _ => self.skip()?,
+        while let Some(key) =
+            self.wire
+                .next_record_key(len, index, first.json_tag_key.as_ref(), None)?
+        {
+            let matches = match key {
+                RecordKey::Expected => true,
+                RecordKey::Required(_) => unreachable!(),
+                RecordKey::Other(Key::Text(key)) => short_str_eq(&key, tag_field),
+                RecordKey::Other(Key::Value(_)) => false,
+            };
+            if !matches {
+                self.skip()?;
+                index += 1;
+                continue;
             }
-            index += 1;
+            let id = if let Some((text, _)) = self.wire.plain_string()
+                && let Some(&id) = group.tag_index.and_then(|tags| tags.get_str(text))
+            {
+                self.wire.position += text.len() + 2;
+                id
+            } else {
+                self.resolve_tag(group, || PathSegment::Key(tag_field.clone()))?
+            };
+            if self.fields_call_user_code(id) {
+                return Ok(None);
+            }
+            let (len, first_index) = if index == 0 {
+                (len, 1)
+            } else {
+                self.wire.restore(start);
+                (self.wire.enter_map()?, 0)
+            };
+            let plan = self.plan.record_plan(id);
+            if matches!(plan.constructor, Constructor::Direct { .. }) {
+                let (instance, present) = self.fill_direct(len, plan, first_index)?;
+                return Ok(Some(plan.finish_direct(self.py, instance, present)));
+            }
+            let values = self.fill_values(len, plan, first_index)?;
+            return Ok(Some(plan.instantiate(self.py, values)));
         }
         Ok(None)
     }

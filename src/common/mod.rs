@@ -27,7 +27,6 @@ pub(crate) mod types;
 pub(crate) mod validate;
 pub(crate) mod writer;
 
-/// Determines the safe recursion depth.
 pub(crate) fn recursion_limit(py: Python<'_>) -> PyResult<usize> {
     let limit: usize = get_recursion_limit(py)?.call0()?.extract()?;
     Ok(limit.min(MAX_DEPTH))

@@ -51,15 +51,24 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
     #[inline(always)]
     pub(crate) fn decode_datetime(&mut self, accepted: u16) -> Decoded<'py> {
         let py = self.py;
-        let found = self.expect_kind(accepted, "datetime", kind::name)?;
-        let scalar = if found == kind::STR {
-            let text = self.wire.read_string()?;
-            if !self.plan.lax
+        let strict = !self.plan.lax;
+        let is_datetime = |text: &str| {
+            strict
                 || matches!(
                     text.as_bytes(),
                     [b'0'..=b'9', b'0'..=b'9', b'0'..=b'9', b'0'..=b'9', b'-', ..]
                 )
-            {
+        };
+        if let Some((text, _)) = self.wire.plain_string()
+            && is_datetime(text)
+        {
+            self.wire.position += text.len() + 2;
+            return datetime_from_text(py, text);
+        }
+        let found = self.expect_kind(accepted, "datetime", kind::name)?;
+        let scalar = if found == kind::STR {
+            let text = self.wire.read_string()?;
+            if is_datetime(&text) {
                 return datetime_from_text(py, &text);
             }
             Scalar::Str(text)

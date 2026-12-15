@@ -1,5 +1,5 @@
 use pyo3::{
-    Bound, PyResult,
+    Bound, Py, PyResult, Python,
     prelude::{PyAnyMethods, PyBytesMethods},
     types::{
         PyBool, PyBytes, PyDict, PyDictMethods, PyInt, PyList, PyListMethods, PyMemoryView,
@@ -23,31 +23,32 @@ use crate::{
     msgpack::ext::Ext,
 };
 
-pub(super) struct ObjectSpan<'py> {
+struct ObjectSpan {
     start: usize,
     end: usize,
     depth: usize,
-    copy_kind: CopyKind<'py>,
-    value: Bound<'py, pyo3::PyAny>,
+    copy_kind: CopyKind,
+    value: Py<pyo3::PyAny>,
 }
 
-enum CopyKind<'py> {
+enum CopyKind {
     Unknown,
     Flat,
-    EmptyList(Bound<'py, pyo3::PyAny>),
+    EmptyList(Py<pyo3::PyAny>),
     Nested,
     RebuildKeys,
 }
 
-impl<'py> ObjectSpan<'py> {
-    fn duplicate(&mut self) -> PyResult<Bound<'py, pyo3::PyAny>> {
-        let dict = self.value.cast_exact::<PyDict>()?;
+impl ObjectSpan {
+    fn duplicate<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::PyAny>> {
+        let value = self.value.bind(py);
+        let dict = value.cast_exact::<PyDict>()?;
         if matches!(self.copy_kind, CopyKind::Unknown) {
             self.copy_kind = CopyKind::Flat;
             for (key, child) in dict.iter() {
                 if let Ok(list) = child.cast_exact::<PyList>() {
                     if list.is_empty() && matches!(self.copy_kind, CopyKind::Flat) {
-                        self.copy_kind = CopyKind::EmptyList(key);
+                        self.copy_kind = CopyKind::EmptyList(key.unbind());
                         continue;
                     }
                 } else if !child.is_exact_instance_of::<PyDict>() {
@@ -61,11 +62,11 @@ impl<'py> ObjectSpan<'py> {
             CopyKind::Flat => Ok(dict.copy()?.into_any()),
             CopyKind::EmptyList(key) => {
                 let copy = dict.copy()?;
-                copy.set_item(key, PyList::empty(self.value.py()))?;
+                copy.set_item(key.bind(py), PyList::empty(py))?;
                 Ok(copy.into_any())
             }
-            CopyKind::RebuildKeys => copy_json::<true>(&self.value),
-            _ => copy_json::<false>(&self.value),
+            CopyKind::RebuildKeys => copy_json::<true>(value),
+            _ => copy_json::<false>(value),
         }
     }
 }
@@ -112,10 +113,34 @@ fn copy_json<'py, const REBUILD_KEYS: bool>(
     }
 }
 
-pub(super) struct StringSpan<'py> {
+struct StringSpan {
     start: usize,
     end: usize,
-    value: Bound<'py, pyo3::types::PyString>,
+    value: Py<pyo3::types::PyString>,
+}
+
+thread_local! {
+    static OBJECTS: std::cell::Cell<Vec<Option<ObjectSpan>>> = const { std::cell::Cell::new(Vec::new()) };
+    static STRINGS: std::cell::Cell<Vec<Option<StringSpan>>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+#[derive(Default)]
+pub(super) struct SpanTables {
+    objects: Vec<Option<ObjectSpan>>,
+    strings: Vec<Option<StringSpan>>,
+}
+
+impl Drop for SpanTables {
+    fn drop(&mut self) {
+        if !self.objects.is_empty() {
+            self.objects.clear();
+            let _ = OBJECTS.try_with(|pool| pool.set(std::mem::take(&mut self.objects)));
+        }
+        if !self.strings.is_empty() {
+            self.strings.clear();
+            let _ = STRINGS.try_with(|pool| pool.set(std::mem::take(&mut self.strings)));
+        }
+    }
 }
 
 impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
@@ -199,30 +224,31 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
         if let Some(head) = bytes[1..].first_chunk::<16>() {
             let word = u128::from_le_bytes(*head);
             let hash = (word as u64 ^ (word >> 64) as u64).wrapping_mul(0x9e3779b97f4a7c15);
-            if self.strings.is_empty() {
+            if self.spans.strings.is_empty() {
                 let count = if self.wire.bytes.len() < 131072 {
                     128
                 } else {
                     1024
                 };
-                self.strings.resize_with(count, || None);
+                self.spans.strings = STRINGS.take();
+                self.spans.strings.resize_with(count, || None);
             }
-            let slot = (hash >> 54) as usize & (self.strings.len() - 1);
-            if let Some(span) = &self.strings[slot]
+            let slot = (hash >> 54) as usize & (self.spans.strings.len() - 1);
+            if let Some(span) = &self.spans.strings[slot]
                 && bytes.starts_with(&self.wire.bytes[span.start..span.end])
             {
                 self.wire.position += span.end - span.start;
                 self.string_misses = 0;
-                return Ok(span.value.clone().into_any());
+                return Ok(span.value.bind(self.py).clone().into_any());
             }
             self.string_misses = self.string_misses.saturating_add(1);
             let text = self.wire.read_string()?;
             let value = string_from_read_text(self.py, &text)?;
             if self.wire.position - start >= 18 {
-                self.strings[slot] = Some(StringSpan {
+                self.spans.strings[slot] = Some(StringSpan {
                     start,
                     end: self.wire.position,
-                    value: value.clone(),
+                    value: value.clone().unbind(),
                 });
             }
             return Ok(value.into_any());
@@ -425,15 +451,16 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
             let hash = u64::from_le_bytes(*head[16..].first_chunk().unwrap())
                 ^ u64::from_le_bytes(*head[40..].first_chunk().unwrap()).rotate_left(13)
                 ^ u64::from_le_bytes(*head[80..].first_chunk().unwrap()).rotate_left(29);
-            if self.objects.is_empty() {
+            if self.spans.objects.is_empty() {
                 let slots = (self.wire.bytes.len() / 512)
                     .clamp(32, 256)
                     .next_power_of_two();
-                self.objects.resize_with(slots, || None);
+                self.spans.objects = OBJECTS.take();
+                self.spans.objects.resize_with(slots, || None);
             }
-            let slot =
-                (hash.wrapping_mul(0x9e3779b97f4a7c15) >> 56) as usize & (self.objects.len() - 1);
-            if let Some(span) = &mut self.objects[slot]
+            let slot = (hash.wrapping_mul(0x9e3779b97f4a7c15) >> 56) as usize
+                & (self.spans.objects.len() - 1);
+            if let Some(span) = &mut self.spans.objects[slot]
                 && span.depth == depth
                 && self
                     .wire
@@ -446,7 +473,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
                 if matches!(span.copy_kind, CopyKind::RebuildKeys) {
                     self.keys.mark_uncached();
                 }
-                return Ok(span.duplicate()?);
+                return Ok(span.duplicate(self.py)?);
             }
             self.object_misses = self.object_misses.saturating_add(1);
             let before = self.keys.uncached_keys();
@@ -458,7 +485,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
                     384
                 }
             {
-                self.objects[slot] = Some(ObjectSpan {
+                self.spans.objects[slot] = Some(ObjectSpan {
                     copy_kind: if self.keys.uncached_keys() == before {
                         CopyKind::Unknown
                     } else {
@@ -467,7 +494,7 @@ impl<'p, 'py, 'a, W: Reader<'a>> Converter<'p, 'py, W> {
                     start,
                     end: self.wire.position,
                     depth,
-                    value: value.clone(),
+                    value: value.clone().unbind(),
                 });
             }
             return Ok(value);

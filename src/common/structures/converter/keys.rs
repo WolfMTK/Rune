@@ -92,7 +92,7 @@ impl WireKey {
 
 struct OrderedKey {
     key: WireKey,
-    suffix: Option<Box<[u8]>>,
+    suffix: [u8; 32],
     consumed: usize,
 }
 
@@ -197,10 +197,8 @@ impl KeyCache {
             && let Some(Some(hit)) = slots.layouts[layout].fields.get(index)
             && let Some(bytes) = wire.rest().first_chunk::<32>()
             && hit.key.matches(bytes)
-            && hit
-                .suffix
-                .as_ref()
-                .is_none_or(|tail| wire.rest()[32..].starts_with(tail))
+            && (hit.consumed <= 32
+                || wire.rest()[32..].starts_with(&hit.suffix[..hit.consumed - 32]))
         {
             wire.position += hit.consumed;
             return Ok(Some(hit.key.value.bind(py).clone()));
@@ -240,7 +238,10 @@ impl KeyCache {
                 let mut bytes = [0; 32];
                 let prefix = len.min(32);
                 bytes[..prefix].copy_from_slice(&wire.bytes[start..start + prefix]);
-                let suffix = (len > 32).then(|| Box::from(&wire.bytes[start + 32..wire.position]));
+                let mut suffix = [0; 32];
+                if len > 32 {
+                    suffix[..len - 32].copy_from_slice(&wire.bytes[start + 32..wire.position]);
+                }
                 fields.push(Some(OrderedKey {
                     key: WireKey {
                         bytes,

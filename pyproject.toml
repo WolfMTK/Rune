@@ -38,7 +38,7 @@ bench = [
     "msgspec==0.23.0"
 ]
 lint = [
-    "ruff>=0.17.1",
+    "ruff>=0.17.7",
 ]
 docs = [
     "sphinx==9.0.4",
